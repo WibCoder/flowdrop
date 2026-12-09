@@ -2,8 +2,11 @@
 
 [![Manifest V3](https://img.shields.io/badge/Chrome%20%2F%20Edge-Manifest%20V3-2563eb.svg)](#安装方式)
 [![License: MIT](https://img.shields.io/badge/License-MIT-22c55e.svg)](LICENSE)
+[![Usage Guide](https://img.shields.io/badge/文档-完整使用指南-06b6d4.svg)](docs/USAGE.md)
 
 一款轻量、零依赖、100% 本地运行的 Chrome / Edge 浏览器扩展，用于在你**已登录的常规浏览器**中一键批量下载 **Google Flow Music（WAV / MP3）** 与 **Google Flow（720p 原始尺寸 MP4 等）** 生成的个人素材，并支持按项目自动分目录归类与命名整理。
+
+> 详细图文步骤、本机自动搬运与 MP4 抽 WAV 教程及常见问题排查，请查看 **[完整使用指南（docs/USAGE.md）](docs/USAGE.md)**。
 
 > A lightweight, zero-dependency, local-only Manifest V3 browser extension for batch-downloading your own generated assets from **Google Flow Music** (`WAV`/`MP3`) and **Google Flow** (`720p` original `MP4`, `1080p`, `GIF`), with automatic per-project folder organization and future domain-change support.
 
@@ -44,6 +47,8 @@ flowdrop/
 │   ├── routes.example.json # 路由配置模板（复制为 routes.local.json 使用，已 gitignore）
 │   ├── run_once.bat        # Windows 双击搬运一次
 │   └── run_watch.bat       # Windows 双击持续监听
+├── docs/
+│   └── USAGE.md            # 完整使用指南与常见问题排查（FAQ）
 ├── scripts/
 │   └── pack_release.py     # 一键打包 extension/ 为 dist/*.zip（用于 GitHub Releases）
 ├── CHANGELOG.md
