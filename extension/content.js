@@ -11,6 +11,9 @@
   const STORAGE_HISTORY_KEY = 'fbd_downloaded_ids_v1';
   const STORAGE_PROJECT_MAP_KEY = 'fbd_project_bindings_v1';
   const STORAGE_LAST_PROJECT_KEY = 'fbd_last_project_v1';
+  const IDB_NAME = 'flowdrop_fs_handles_v1';
+  const IDB_STORE = 'handles';
+  const EXT_VERSION = (chrome.runtime && chrome.runtime.getManifest && chrome.runtime.getManifest().version) || '2.0.0';
 
   const state = {
     site: 'unknown', // 'flow-music' | 'google-flow' | 'generic'
@@ -22,18 +25,24 @@
     projectFolder: '', // custom project folder bound to current page/session/project
     lastProjectFolder: '',
     projectBindings: {}, // pageKey -> projectFolder
+    customDirHandle: null, // FileSystemDirectoryHandle for direct disk writes
+    lastDirHandle: null, // Most recently picked handle on this origin
+    hookReady: false,
     settings: {
       useSubfolder: true,
       flowMusicSubfolder: 'FlowMusic',
       googleFlowSubfolder: 'GoogleFlow',
       flowMusicFormat: 'wav',
       googleFlowQuality: '720p',
+      googleFlowAudioMode: 'mp4_and_wav', // 'mp4_and_wav' | 'wav_only' | 'mp4_only'
+      trimSilence: false,
       delayMs: 1800
     },
     downloadedKeys: new Set(),
     lastUrl: location.href,
     logText: '就绪：点击「扫描」或直接勾选后一键下载',
     pendingDownloadWaiter: null,
+    pendingBlobCapture: null,
     activeItem: null,
     batch: { total: 0, completed: 0, ok: 0, fail: 0 }
   };
@@ -654,6 +663,7 @@
 
     state.site = detectSite();
     syncProjectFolderForCurrentPage();
+    syncCustomDirForCurrentPage().then(() => updatePathPreview());
     let scanned = [];
     if (state.site === 'flow-music') scanned = scanFlowMusic();
     else if (state.site === 'google-flow') scanned = scanGoogleFlow();
@@ -768,13 +778,450 @@
     };
   }
 
-  // ---- Flow Music Download Engine (3-layer fallback) ----
+  function openFsDb() {
+    return new Promise((resolve, reject) => {
+      const req = indexedDB.open(IDB_NAME, 1);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(IDB_STORE)) {
+          db.createObjectStore(IDB_STORE);
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+  }
+
+  async function idbGetHandle(key) {
+    try {
+      const db = await openFsDb();
+      return await new Promise((resolve) => {
+        const tx = db.transaction(IDB_STORE, 'readonly');
+        const req = tx.objectStore(IDB_STORE).get(key);
+        req.onsuccess = () => resolve(req.result || null);
+        req.onerror = () => resolve(null);
+      });
+    } catch (_) {
+      return null;
+    }
+  }
+
+  async function idbSetHandle(key, handle) {
+    try {
+      const db = await openFsDb();
+      await new Promise((resolve) => {
+        const tx = db.transaction(IDB_STORE, 'readwrite');
+        tx.objectStore(IDB_STORE).put(handle, key);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+      });
+    } catch (_) {}
+  }
+
+  async function idbDeleteHandle(key) {
+    try {
+      const db = await openFsDb();
+      await new Promise((resolve) => {
+        const tx = db.transaction(IDB_STORE, 'readwrite');
+        tx.objectStore(IDB_STORE).delete(key);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+      });
+    } catch (_) {}
+  }
+
+  async function syncCustomDirForCurrentPage() {
+    if (typeof window.showDirectoryPicker !== 'function') {
+      state.customDirHandle = null;
+      state.lastDirHandle = null;
+      return;
+    }
+    const key = getPageBindingKey();
+    state.customDirHandle = await idbGetHandle(key);
+    state.lastDirHandle = await idbGetHandle('__last__');
+  }
+
+  async function pickCustomDirectory() {
+    if (typeof window.showDirectoryPicker !== 'function') {
+      setLog('当前浏览器不支持原生目录选择器，将继续保存到 Downloads');
+      return;
+    }
+    try {
+      const handle = await window.showDirectoryPicker({
+        id: 'flowdrop-output',
+        mode: 'readwrite'
+      });
+      if (!handle) return;
+      const key = getPageBindingKey();
+      state.customDirHandle = handle;
+      state.lastDirHandle = handle;
+      await idbSetHandle(key, handle);
+      await idbSetHandle('__last__', handle);
+      // WYSIWYG default: when user explicitly picks a folder, write flat into it unless they re-check subfolder
+      if (state.settings.useSubfolder) {
+        await saveSettings({ useSubfolder: false });
+      }
+      setLog(`已绑定直写目录：📁 ${handle.name}/`);
+      render();
+    } catch (err) {
+      if (err && err.name === 'AbortError') return;
+      setLog(`选择目录失败：${String(err && err.message ? err.message : err)}`);
+    }
+  }
+
+  async function useLastCustomDirectory() {
+    if (!state.lastDirHandle) return;
+    const key = getPageBindingKey();
+    state.customDirHandle = state.lastDirHandle;
+    await idbSetHandle(key, state.lastDirHandle);
+    if (state.settings.useSubfolder) {
+      await saveSettings({ useSubfolder: false });
+    }
+    setLog(`已复用目录：📁 ${state.customDirHandle.name}/`);
+    render();
+  }
+
+  async function clearCustomDirectory() {
+    const key = getPageBindingKey();
+    state.customDirHandle = null;
+    await idbDeleteHandle(key);
+    // Revert to organized Downloads subfolder by default
+    if (!state.settings.useSubfolder) {
+      await saveSettings({ useSubfolder: true });
+    }
+    setLog('已切回默认浏览器 Downloads 目录');
+    render();
+  }
+
+  async function ensureDirHandlePermission(handle) {
+    if (!handle) return false;
+    try {
+      const perm = await handle.queryPermission({ mode: 'readwrite' });
+      if (perm === 'granted') return true;
+      const req = await handle.requestPermission({ mode: 'readwrite' });
+      return req === 'granted';
+    } catch (_) {
+      return false;
+    }
+  }
+
+  async function writeUniqueFileToDir(rootHandle, subPath, filename, data) {
+    let dir = rootHandle;
+    if (subPath) {
+      const parts = String(subPath)
+        .split(/[\\/]/)
+        .map((p) => sanitizeFilename(p, ''))
+        .filter(Boolean);
+      for (const seg of parts) {
+        dir = await dir.getDirectoryHandle(seg, { create: true });
+      }
+    }
+
+    const clean = sanitizeFilename(filename, 'file');
+    const dot = clean.lastIndexOf('.');
+    const stem = dot > 0 ? clean.slice(0, dot) : clean;
+    const ext = dot > 0 ? clean.slice(dot) : '';
+
+    let finalName = clean;
+    let idx = 2;
+    while (true) {
+      try {
+        await dir.getFileHandle(finalName, { create: false });
+        finalName = `${stem}_${idx}${ext}`;
+        idx++;
+      } catch (_) {
+        break;
+      }
+    }
+
+    const fh = await dir.getFileHandle(finalName, { create: true });
+    const writable = await fh.createWritable();
+    await writable.write(data);
+    await writable.close();
+    return finalName;
+  }
+
+  // ---- Pure-JS MP4/WebM -> 16-bit PCM WAV Converter (zero external deps!) ----
+  function encodeAudioBufferToWav(audioBuffer, { trimSilence = false } = {}) {
+    const numChannels = Math.min(2, audioBuffer.numberOfChannels || 1);
+    const sampleRate = audioBuffer.sampleRate || 48000;
+    const totalLen = audioBuffer.length;
+
+    const channels = [];
+    for (let c = 0; c < numChannels; c++) {
+      channels.push(audioBuffer.getChannelData(c));
+    }
+
+    let startIdx = 0;
+    let endIdx = totalLen;
+
+    if (trimSilence && totalLen > 0) {
+      const threshold = 0.003; // ~ -50 dB
+      let firstActive = -1;
+      let lastActive = -1;
+      for (let i = 0; i < totalLen; i++) {
+        let peak = 0;
+        for (let c = 0; c < numChannels; c++) {
+          const v = Math.abs(channels[c][i]);
+          if (v > peak) peak = v;
+        }
+        if (peak >= threshold) {
+          if (firstActive === -1) firstActive = i;
+          lastActive = i;
+        }
+      }
+      if (firstActive !== -1 && lastActive > firstActive) {
+        const leadPad = Math.floor(sampleRate * 0.015);
+        const tailPad = Math.floor(sampleRate * 0.04);
+        startIdx = Math.max(0, firstActive - leadPad);
+        endIdx = Math.min(totalLen, lastActive + 1 + tailPad);
+        if (endIdx - startIdx < Math.floor(sampleRate * 0.05)) {
+          startIdx = 0;
+          endIdx = totalLen;
+        }
+      }
+    }
+
+    const frameCount = Math.max(0, endIdx - startIdx);
+    const bytesPerSample = 2;
+    const blockAlign = numChannels * bytesPerSample;
+    const dataByteLength = frameCount * blockAlign;
+    const outBuffer = new ArrayBuffer(44 + dataByteLength);
+    const view = new DataView(outBuffer);
+
+    const writeStr = (offset, str) => {
+      for (let i = 0; i < str.length; i++) view.setUint8(offset + i, str.charCodeAt(i));
+    };
+
+    writeStr(0, 'RIFF');
+    view.setUint32(4, 36 + dataByteLength, true);
+    writeStr(8, 'WAVE');
+    writeStr(12, 'fmt ');
+    view.setUint32(16, 16, true); // PCM chunk size
+    view.setUint16(20, 1, true); // PCM format
+    view.setUint16(22, numChannels, true);
+    view.setUint32(24, sampleRate, true);
+    view.setUint32(28, sampleRate * blockAlign, true);
+    view.setUint16(32, blockAlign, true);
+    view.setUint16(34, 16, true); // 16-bit
+    writeStr(36, 'data');
+    view.setUint32(40, dataByteLength, true);
+
+    let offset = 44;
+    for (let i = startIdx; i < endIdx; i++) {
+      for (let c = 0; c < numChannels; c++) {
+        const sample = Math.max(-1, Math.min(1, channels[c][i]));
+        view.setInt16(offset, sample < 0 ? Math.round(sample * 0x8000) : Math.round(sample * 0x7fff), true);
+        offset += 2;
+      }
+    }
+
+    return {
+      wavBytes: new Uint8Array(outBuffer),
+      sampleRate,
+      channels: numChannels,
+      durationSec: frameCount / sampleRate
+    };
+  }
+
+  async function convertMediaBufferToWav(arrayBuffer, opts = {}) {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) throw new Error('浏览器不支持 Web Audio API');
+    const ctx = new AudioCtx();
+    try {
+      // decodeAudioData detaches the passed buffer, so slice a fresh copy
+      const decoded = await ctx.decodeAudioData(arrayBuffer.slice(0));
+      return encodeAudioBufferToWav(decoded, opts);
+    } finally {
+      try { await ctx.close(); } catch (_) {}
+    }
+  }
+
+  // ---- MAIN-World Blob Capture Bridge (page_hook.js) ----
+  function pingPageHook() {
+    return new Promise((resolve) => {
+      if (state.hookReady) {
+        resolve(true);
+        return;
+      }
+      const onPong = (ev) => {
+        if (ev.source === window && ev.data && ev.data.__flowdrop && ev.data.type === 'FBD_PONG_HOOK') {
+          state.hookReady = true;
+          window.removeEventListener('message', onPong);
+          resolve(true);
+        }
+      };
+      window.addEventListener('message', onPong);
+      window.postMessage({ __flowdrop: true, type: 'FBD_PING_HOOK' }, '*');
+      setTimeout(() => {
+        window.removeEventListener('message', onPong);
+        resolve(state.hookReady);
+      }, 450);
+    });
+  }
+
+  function armBlobCapture({ suppressNative = true, timeoutMs = 25000 } = {}) {
+    const reqId = `req_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    let resolveCap;
+    const promise = new Promise((r) => (resolveCap = r));
+
+    const timer = setTimeout(() => {
+      if (state.pendingBlobCapture && state.pendingBlobCapture.reqId === reqId) {
+        state.pendingBlobCapture = null;
+        disarmBlobCapture();
+        resolveCap({ ok: false, timeout: true });
+      }
+    }, timeoutMs);
+
+    state.pendingBlobCapture = {
+      reqId,
+      resolve(payload) {
+        clearTimeout(timer);
+        if (state.pendingBlobCapture && state.pendingBlobCapture.reqId === reqId) {
+          state.pendingBlobCapture = null;
+        }
+        resolveCap(payload);
+      }
+    };
+
+    window.postMessage(
+      {
+        __flowdrop: true,
+        type: 'FBD_ARM_CAPTURE',
+        reqId,
+        suppressNative,
+        ttlMs: timeoutMs + 5000
+      },
+      '*'
+    );
+
+    return { reqId, promise };
+  }
+
+  function disarmBlobCapture() {
+    state.pendingBlobCapture = null;
+    window.postMessage({ __flowdrop: true, type: 'FBD_DISARM_CAPTURE' }, '*');
+  }
+
+  window.addEventListener('message', (ev) => {
+    if (ev.source !== window || !ev.data || !ev.data.__flowdrop) return;
+    const msg = ev.data;
+    if (msg.type === 'FBD_PONG_HOOK') {
+      state.hookReady = true;
+      return;
+    }
+    if (msg.type === 'FBD_BLOB_CAPTURED') {
+      if (state.pendingBlobCapture && (!msg.reqId || state.pendingBlobCapture.reqId === msg.reqId)) {
+        state.pendingBlobCapture.resolve({
+          ok: true,
+          buffer: msg.buffer,
+          filename: msg.filename || '',
+          mimeType: msg.mimeType || '',
+          size: msg.size || (msg.buffer ? msg.buffer.byteLength : 0)
+        });
+      }
+      return;
+    }
+    if (msg.type === 'FBD_BLOB_ERROR') {
+      if (state.pendingBlobCapture && (!msg.reqId || state.pendingBlobCapture.reqId === msg.reqId)) {
+        state.pendingBlobCapture.resolve({ ok: false, error: msg.error || '读取 Blob 失败' });
+      }
+    }
+  });
+
+  async function saveBlobViaDownloads(blob, filename, { site, subfolder, expectedTitle, preferredExt }) {
+    const blobUrl = URL.createObjectURL(blob);
+    try {
+      await chrome.runtime.sendMessage({
+        type: 'SET_PENDING_ROUTE',
+        site,
+        origin: location.origin,
+        useSubfolder: state.settings.useSubfolder,
+        subfolder,
+        expectedTitle,
+        preferredExt,
+        ttlMs: 30000
+      });
+      const waiter = waitForBackgroundDownload(15000, 45000);
+      const a = document.createElement('a');
+      a.href = blobUrl;
+      a.download = filename;
+      a.style.display = 'none';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      return await waiter.awaitResult();
+    } finally {
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 12000);
+    }
+  }
+
+  function replaceExt(filename, newExt) {
+    const clean = sanitizeFilename(filename, 'audio');
+    const ext = newExt.startsWith('.') ? newExt : `.${newExt}`;
+    const dot = clean.lastIndexOf('.');
+    return dot > 0 ? `${clean.slice(0, dot)}${ext}` : `${clean}${ext}`;
+  }
+
+  // ---- Flow Music Download Engine (Custom Dir + 3-layer fallback) ----
+  async function fetchArrayBufferWithProgress(url, item, labelPrefix) {
+    const resp = await fetch(url, { credentials: 'include' });
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    const total = Number(resp.headers.get('content-length')) || 0;
+    if (!resp.body || !resp.body.getReader) {
+      const buf = await resp.arrayBuffer();
+      return buf;
+    }
+    const reader = resp.body.getReader();
+    const chunks = [];
+    let received = 0;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      chunks.push(value);
+      received += value.byteLength;
+      if (total > 0) {
+        const pct = Math.min(99, Math.round((received / total) * 100));
+        setItemProgress(item, pct, `${labelPrefix}${pct}% · ${formatBytes(received)} / ${formatBytes(total)}`);
+      } else {
+        setItemProgress(item, null, `${labelPrefix}已接收 ${formatBytes(received)}...`);
+      }
+    }
+    const merged = new Uint8Array(received);
+    let pos = 0;
+    for (const c of chunks) {
+      merged.set(c, pos);
+      pos += c.byteLength;
+    }
+    return merged.buffer;
+  }
+
   async function downloadFlowMusicItem(item) {
     const fmt = (state.settings.flowMusicFormat || 'wav').toLowerCase();
     const shortId = (item.songId || '').slice(0, 8);
     const cleanFile = `${sanitizeFilename(item.title, 'track')}${shortId ? '_' + shortId : ''}.${fmt}`;
     const apiUrl = `${location.origin}/__api/download/audio/${item.songId}?format=${fmt}`;
     const targetSubfolder = resolveTargetSubfolder('flow-music');
+
+    // Direct write to user-chosen local folder (bypasses Downloads completely!)
+    if (state.customDirHandle && item.songId) {
+      try {
+        setItemProgress(item, null, `拉取 ${fmt.toUpperCase()} 中...`);
+        setLog(`直写本地目录 (${state.customDirHandle.name}): ${item.title}`);
+        const buf = await fetchArrayBufferWithProgress(apiUrl, item, '');
+        setItemProgress(item, 99, `写入 📁 ${state.customDirHandle.name}...`);
+        const savedName = await writeUniqueFileToDir(
+          state.customDirHandle,
+          state.settings.useSubfolder ? targetSubfolder : '',
+          cleanFile,
+          new Uint8Array(buf)
+        );
+        setItemProgress(item, 100, `100% · 已写入 ${savedName}`);
+        return { ok: true, filename: savedName };
+      } catch (err) {
+        setLog(`直写失败，尝试常规下载：${String(err && err.message ? err.message : err)}`);
+      }
+    }
 
     // Layer 1: Direct chrome.downloads via background (cookies included, zero RAM bloat)
     if (item.songId) {
@@ -912,9 +1359,94 @@
     );
   }
 
+  async function saveCapturedGoogleFlowMedia(item, captured, { quality, sub, audioMode, trimSilence }) {
+    const isGif = quality === 'gif' || /gif/i.test(captured.mimeType || '');
+    const defaultExt = isGif ? 'gif' : 'mp4';
+    const rawName = captured.filename
+      ? sanitizeFilename(captured.filename, `${sanitizeFilename(item.rawTitle || item.title, 'clip')}.${defaultExt}`)
+      : `${sanitizeFilename(item.rawTitle || item.title, 'clip')}${item.takeIndex ? `_t${item.takeIndex}` : ''}.${defaultExt}`;
+    const mediaFilename = /\.(mp4|webm|mov|gif)$/i.test(rawName) ? rawName : `${rawName}.${defaultExt}`;
+    const wavFilename = replaceExt(mediaFilename, '.wav');
+
+    const wantWav = !isGif && (audioMode === 'mp4_and_wav' || audioMode === 'wav_only');
+    const wantMp4 = isGif || audioMode === 'mp4_and_wav' || audioMode === 'mp4_only';
+
+    let wavResult = null;
+    if (wantWav) {
+      setItemProgress(item, 72, '浏览器原生解码转 WAV...');
+      try {
+        wavResult = await convertMediaBufferToWav(captured.buffer, { trimSilence });
+      } catch (err) {
+        if (audioMode === 'wav_only') {
+          return { ok: false, error: `转 WAV 失败（该视频可能无音轨）：${String(err && err.message ? err.message : err)}` };
+        }
+        setLog(`提示：${item.title} 音频解码失败，将仅保存原 MP4`);
+      }
+    }
+
+    // Path A: Direct write to user's chosen local folder via File System Access API
+    if (state.customDirHandle) {
+      const targetSub = state.settings.useSubfolder ? sub : '';
+      const savedNames = [];
+      if (wantMp4) {
+        setItemProgress(item, wantWav ? 84 : 90, `写入 ${mediaFilename}...`);
+        const savedMp4 = await writeUniqueFileToDir(
+          state.customDirHandle,
+          targetSub,
+          mediaFilename,
+          new Uint8Array(captured.buffer)
+        );
+        savedNames.push(savedMp4);
+      }
+      if (wantWav && wavResult) {
+        setItemProgress(item, 95, `写入 ${wavFilename} (${formatBytes(wavResult.wavBytes.byteLength)})...`);
+        const savedWav = await writeUniqueFileToDir(
+          state.customDirHandle,
+          targetSub,
+          wavFilename,
+          wavResult.wavBytes
+        );
+        savedNames.push(savedWav);
+      }
+      setItemProgress(item, 100, `100% · 已写入 📁 ${state.customDirHandle.name}`);
+      return { ok: true, filename: savedNames.join(' + ') };
+    }
+
+    // Path B: Default Chrome Downloads folder
+    const savedNames = [];
+    if (wantMp4) {
+      setItemProgress(item, wantWav ? 82 : 90, `保存 ${mediaFilename}...`);
+      const mp4Res = await saveBlobViaDownloads(
+        new Blob([captured.buffer], { type: captured.mimeType || 'video/mp4' }),
+        mediaFilename,
+        { site: 'google-flow', subfolder: sub, expectedTitle: item.rawTitle || item.title, preferredExt: defaultExt }
+      );
+      if (!mp4Res.ok) return mp4Res;
+      savedNames.push(mp4Res.filename || mediaFilename);
+    }
+    if (wantWav && wavResult) {
+      setItemProgress(item, 94, `保存 ${wavFilename} (${formatBytes(wavResult.wavBytes.byteLength)})...`);
+      const wavRes = await saveBlobViaDownloads(
+        new Blob([wavResult.wavBytes], { type: 'audio/wav' }),
+        wavFilename,
+        { site: 'google-flow', subfolder: sub, expectedTitle: item.rawTitle || item.title, preferredExt: 'wav' }
+      );
+      if (!wavRes.ok) return wavRes;
+      savedNames.push(wavRes.filename || wavFilename);
+    }
+    setItemProgress(item, 100, '100% · 已完成');
+    return { ok: true, filename: savedNames.join(' + ') };
+  }
+
   async function downloadGoogleFlowItem(item) {
     const quality = state.settings.googleFlowQuality || '720p';
+    const audioMode = state.settings.googleFlowAudioMode || 'mp4_and_wav';
+    const trimSilence = Boolean(state.settings.trimSilence);
     const sub = resolveTargetSubfolder('google-flow');
+
+    const needBlobCapture = Boolean(state.customDirHandle) || (quality !== 'gif' && audioMode !== 'mp4_only');
+    const hookOk = needBlobCapture ? await pingPageHook() : false;
+    const useBlobCapture = needBlobCapture && hookOk;
 
     // Clean any open menu first
     await closeOpenMenus();
@@ -992,7 +1524,7 @@
         };
       }
 
-      // Prepare download route before opening submenu / clicking download
+      // Prepare download route (needed for native fallback OR non-blob CDN downloads)
       await chrome.runtime.sendMessage({
         type: 'SET_PENDING_ROUTE',
         site: 'google-flow',
@@ -1005,6 +1537,7 @@
       });
 
       const earlyWaiter = waitForBackgroundDownload(22000, 50000);
+      const blobCap = useBlobCapture ? armBlobCapture({ suppressNative: true, timeoutMs: 25000 }) : null;
 
       // Open resolution submenu via deepHover (hits both menuitem AND its parent wrapper!) -> ArrowRight -> click
       setItemProgress(item, 35, '展开画质子菜单...');
@@ -1026,19 +1559,40 @@
         const qLabel = getMenuItemLabel(qualityItem);
         setItemProgress(item, null, `等待网页生成流 (${qLabel})...`);
         setLog(`正在导出 (${qLabel}): ${item.title}`);
-        // Full pointer+mouse+click sequence (matches Playwright page.mouse.click for Radix/Angular!)
         dispatchRealClick(qualityItem);
         await sleep(300);
-        // If menu item is still visible and connected, also send Enter as backup
         if (qualityItem.isConnected && isVisible(qualityItem)) {
           try { qualityItem.focus({ preventScroll: true }); } catch (_) {}
           pressKey(qualityItem, 'Enter');
         }
+
+        if (blobCap) {
+          // Race blob capture vs native download fallback (in case Google Flow uses direct CDN URL)
+          const raced = await Promise.race([
+            blobCap.promise.then((r) => ({ via: 'blob', res: r })),
+            earlyWaiter.awaitResult().then((r) => ({ via: 'native', res: r }))
+          ]);
+          disarmBlobCapture();
+          await closeOpenMenus();
+
+          if (raced.via === 'blob' && raced.res && raced.res.ok) {
+            state.pendingDownloadWaiter = null;
+            return await saveCapturedGoogleFlowMedia(item, raced.res, { quality, sub, audioMode, trimSilence });
+          }
+          if (raced.via === 'native' && raced.res && raced.res.ok) {
+            return raced.res;
+          }
+          // Wait for whichever finished second if first timed out
+          return (raced.res && !raced.res.ok)
+            ? { ok: false, error: raced.res.error || '未捕获到视频流（请刷新页面后重试）' }
+            : { ok: false, error: '未捕获到视频流' };
+        }
+
         const res = await earlyWaiter.awaitResult();
         await closeOpenMenus();
         return res;
       } else {
-        // Submenu did not open — wait briefly in case clicking "下载" directly started a download (e.g. image)
+        disarmBlobCapture();
         const quickRes = await Promise.race([
           earlyWaiter.awaitResult(),
           sleep(3500).then(() => ({ timeoutQuick: true }))
@@ -1068,9 +1622,23 @@
       ttlMs: 35000
     });
     const waiter = waitForBackgroundDownload(18000, 45000);
+    const blobCap = useBlobCapture ? armBlobCapture({ suppressNative: true, timeoutMs: 25000 }) : null;
     const qualityItem = await waitFor(() => pickGoogleFlowQualityMenuItem(quality), 2500, 100);
     if (qualityItem) {
-      try { qualityItem.click(); } catch (_) { dispatchRealClick(qualityItem); }
+      dispatchRealClick(qualityItem);
+    }
+    if (blobCap) {
+      const raced = await Promise.race([
+        blobCap.promise.then((r) => ({ via: 'blob', res: r })),
+        waiter.awaitResult().then((r) => ({ via: 'native', res: r }))
+      ]);
+      disarmBlobCapture();
+      await closeOpenMenus();
+      if (raced.via === 'blob' && raced.res && raced.res.ok) {
+        state.pendingDownloadWaiter = null;
+        return await saveCapturedGoogleFlowMedia(item, raced.res, { quality, sub, audioMode, trimSilence });
+      }
+      return raced.res || { ok: false, error: '下载失败' };
     }
     const res = await waiter.awaitResult();
     await closeOpenMenus();
@@ -1200,6 +1768,15 @@
       return;
     }
 
+    // Request File System Access permission right inside the user click gesture!
+    if (state.customDirHandle) {
+      const granted = await ensureDirHandlePermission(state.customDirHandle);
+      if (!granted) {
+        setLog(`未授予文件夹「${state.customDirHandle.name}」写入权限，已取消（可点「恢复 Downloads」或重新授权）`);
+        return;
+      }
+    }
+
     state.running = true;
     state.stopRequested = false;
     state.batch = { total: queue.length, completed: 0, ok: 0, fail: 0 };
@@ -1289,9 +1866,20 @@
         }
         .header-left { display: flex; align-items: center; gap: 8px; }
         .title { font-weight: 700; font-size: 13.5px; color: #fff; }
+        .ver-tag { font-size: 10.5px; color: #94a3b8; font-weight: 500; }
         .badge {
           font-size: 11px; padding: 2px 7px; border-radius: 999px;
           background: rgba(56,189,248,0.16); color: #7dd3fc; border: 1px solid rgba(56,189,248,0.3);
+        }
+        .btn-dir {
+          background: rgba(148,163,184,0.14); color: #e2e8f0;
+          border: 1px solid rgba(148,163,184,0.28); border-radius: 7px;
+          padding: 5px 9px; font-size: 11.5px; font-weight: 600; cursor: pointer;
+          flex: 1; text-align: left; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+        }
+        .btn-dir:hover:not(:disabled) { border-color: #38bdf8; color: #fff; }
+        .btn-dir.active {
+          background: rgba(6,182,212,0.16); border-color: rgba(56,189,248,0.55); color: #7dd3fc;
         }
         .icon-btn {
           background: transparent; color: #94a3b8; border: 1px solid rgba(148,163,184,0.22);
@@ -1417,6 +2005,7 @@
         <div class="header">
           <div class="header-left">
             <span class="title">FlowDrop</span>
+            <span class="ver-tag" id="verTag"></span>
             <span class="badge" id="siteBadge">识别中</span>
           </div>
           <div class="row">
@@ -1434,12 +2023,29 @@
               <option value="2800">间隔 2.8s</option>
               <option value="4000">间隔 4.0s</option>
             </select>
-            <label class="chk" title="自动归类到 Downloads/FlowMusic 或 GoogleFlow 子目录">
-              <input type="checkbox" id="chkSubfolder" /> 分目录归类
+            <label class="chk" title="勾选后自动建子目录；选定自定义目录时默认取消（直接平铺写入）">
+              <input type="checkbox" id="chkSubfolder" /> 分目录
             </label>
           </div>
 
-          <div class="row">
+          <div class="row hidden" id="audioModeRow">
+            <select id="selAudioMode" title="Google Flow 视频转 WAV 模式（浏览器原生解码，无需 FFmpeg）" style="flex:1;">
+              <option value="mp4_and_wav">导出：MP4 + 自动抽 WAV</option>
+              <option value="wav_only">导出：仅保存 WAV（不要 MP4）</option>
+              <option value="mp4_only">导出：仅保存原 MP4</option>
+            </select>
+            <label class="chk" id="lblTrimSilence" title="自动温和裁掉头尾空白静音（保留起音与尾音）">
+              <input type="checkbox" id="chkTrimSilence" /> 裁静音
+            </label>
+          </div>
+
+          <div class="row" id="dirPickerRow">
+            <button class="btn-dir" id="btnPickDir" title="直接选择硬盘任意项目目录（突破 Downloads 限制）">📁 选择本地保存目录...</button>
+            <button class="btn btn-ghost hidden" id="btnUseLastDir" title="复用上次选择的目录"></button>
+            <button class="btn btn-ghost hidden" id="btnClearDir" title="恢复保存到默认 Downloads">✕</button>
+          </div>
+
+          <div class="row" id="projectRow">
             <input type="text" class="search" id="txtProject" placeholder="项目文件夹（如 MyProject；留空=自动识别）" />
             <button class="btn btn-ghost hidden" id="btnUseLastProj" title="一键复用上次填的项目名"></button>
           </div>
@@ -1475,15 +2081,30 @@
     dom.pillDot = shadow.getElementById('pillDot');
     dom.pillText = shadow.getElementById('pillText');
     dom.panel = shadow.getElementById('panel');
+    dom.verTag = shadow.getElementById('verTag');
     dom.siteBadge = shadow.getElementById('siteBadge');
     dom.btnScan = shadow.getElementById('btnScan');
     dom.btnClose = shadow.getElementById('btnClose');
     dom.selFormat = shadow.getElementById('selFormat');
     dom.selDelay = shadow.getElementById('selDelay');
     dom.chkSubfolder = shadow.getElementById('chkSubfolder');
+    dom.audioModeRow = shadow.getElementById('audioModeRow');
+    dom.selAudioMode = shadow.getElementById('selAudioMode');
+    dom.lblTrimSilence = shadow.getElementById('lblTrimSilence');
+    dom.chkTrimSilence = shadow.getElementById('chkTrimSilence');
+    dom.dirPickerRow = shadow.getElementById('dirPickerRow');
+    dom.btnPickDir = shadow.getElementById('btnPickDir');
+    dom.btnUseLastDir = shadow.getElementById('btnUseLastDir');
+    dom.btnClearDir = shadow.getElementById('btnClearDir');
+    dom.projectRow = shadow.getElementById('projectRow');
     dom.txtProject = shadow.getElementById('txtProject');
     dom.btnUseLastProj = shadow.getElementById('btnUseLastProj');
     dom.pathPreview = shadow.getElementById('pathPreview');
+
+    if (dom.verTag) dom.verTag.textContent = `v${EXT_VERSION}`;
+    if (typeof window.showDirectoryPicker !== 'function' && dom.dirPickerRow) {
+      dom.dirPickerRow.classList.add('hidden');
+    }
     dom.txtFilter = shadow.getElementById('txtFilter');
     dom.btnScrollScan = shadow.getElementById('btnScrollScan');
     dom.btnAll = shadow.getElementById('btnAll');
@@ -1526,6 +2147,19 @@
       render();
     });
 
+    dom.selAudioMode.addEventListener('change', () => {
+      saveSettings({ googleFlowAudioMode: dom.selAudioMode.value });
+      render();
+    });
+
+    dom.chkTrimSilence.addEventListener('change', () => {
+      saveSettings({ trimSilence: dom.chkTrimSilence.checked });
+    });
+
+    dom.btnPickDir.addEventListener('click', () => pickCustomDirectory());
+    dom.btnUseLastDir.addEventListener('click', () => useLastCustomDirectory());
+    dom.btnClearDir.addEventListener('click', () => clearCustomDirectory());
+
     dom.txtProject.addEventListener('input', () => {
       setProjectFolderForCurrentPage(dom.txtProject.value);
       updatePathPreview();
@@ -1566,7 +2200,14 @@
   function updatePathPreview() {
     if (!dom.pathPreview) return;
     const sub = resolveTargetSubfolder();
-    dom.pathPreview.textContent = sub ? `保存到: Downloads/${sub}/` : '保存到: Downloads/（不建子目录）';
+    if (state.customDirHandle) {
+      const name = state.customDirHandle.name;
+      dom.pathPreview.textContent = (state.settings.useSubfolder && sub)
+        ? `直写目录: 📁 ${name}/${sub}/`
+        : `直写目录: 📁 ${name}/（平铺写入）`;
+    } else {
+      dom.pathPreview.textContent = sub ? `保存到: Downloads/${sub}/` : '保存到: Downloads/（不建子目录）';
+    }
     dom.pathPreview.title = dom.pathPreview.textContent;
   }
 
@@ -1612,6 +2253,36 @@
 
     dom.selDelay.value = String(state.settings.delayMs || 1800);
     dom.chkSubfolder.checked = state.settings.useSubfolder !== false;
+
+    // Google Flow audio conversion controls
+    const isGfVideo = state.site === 'google-flow' && (state.settings.googleFlowQuality || '720p') !== 'gif';
+    dom.audioModeRow.classList.toggle('hidden', !isGfVideo);
+    if (isGfVideo) {
+      const mode = state.settings.googleFlowAudioMode || 'mp4_and_wav';
+      dom.selAudioMode.value = mode;
+      dom.chkTrimSilence.checked = Boolean(state.settings.trimSilence);
+      dom.lblTrimSilence.classList.toggle('hidden', mode === 'mp4_only');
+    }
+
+    // Custom directory picker state
+    const hasDir = Boolean(state.customDirHandle);
+    dom.btnPickDir.classList.toggle('active', hasDir);
+    dom.btnPickDir.disabled = state.running;
+    dom.btnPickDir.textContent = hasDir
+      ? `📁 ${state.customDirHandle.name}（点击更换）`
+      : '📁 选择本地保存目录（可选）';
+    dom.btnClearDir.classList.toggle('hidden', !hasDir);
+    dom.btnClearDir.disabled = state.running;
+    const showLastDir = Boolean(!hasDir && state.lastDirHandle);
+    dom.btnUseLastDir.classList.toggle('hidden', !showLastDir);
+    if (showLastDir) {
+      dom.btnUseLastDir.textContent = `用「${state.lastDirHandle.name.slice(0, 10)}」`;
+      dom.btnUseLastDir.disabled = state.running;
+    }
+
+    // Hide Downloads project-folder input when writing flat into a chosen local folder
+    const hideProjectRow = hasDir && !state.settings.useSubfolder;
+    dom.projectRow.classList.toggle('hidden', hideProjectRow);
 
     if (document.activeElement !== dom.txtProject && dom.txtProject.value !== state.projectFolder) {
       dom.txtProject.value = state.projectFolder;
@@ -1820,8 +2491,10 @@
   // ---- Boot ----
   (async () => {
     await loadPersisted();
+    await syncCustomDirForCurrentPage();
     mountUI();
     watchUrlChanges();
+    pingPageHook();
     // Delay initial scan slightly so SPA hydrated content is present
     setTimeout(() => rescan(false), 1000);
     setTimeout(() => {

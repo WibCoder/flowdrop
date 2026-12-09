@@ -1,5 +1,13 @@
 # Changelog
 
+## [2.0.0] - 2026-12-10
+
+### Added
+- **In-Browser MP4 -> WAV Extraction (Zero External Dependencies)**: Uses Chrome's built-in Web Audio API (`AudioContext.decodeAudioData`) + pure-JS 16-bit PCM WAV encoder with optional silence trimming (`裁静音`) and 3 selectable export modes (`MP4 + 自动抽 WAV` / `仅保存 WAV` / `仅保存原 MP4`).
+- **Direct Local Folder Output (File System Access API)**: Pick any target project folder on disk (`📁 选择本地保存目录`) directly from the floating panel, persisted per-page in IndexedDB with one-click reuse (`用「...」`). Defaults to flat writing into the chosen folder (WYSIWYG), or honors `分目录` when checked.
+- **MAIN-World Blob Hook (`extension/page_hook.js`)**: Cleanly captures in-memory media Blobs during FlowDrop downloads without interfering with normal browsing.
+- Version indicator (`v2.0.0`) directly in the floating panel header.
+
 ## [1.2.1] - 2026-12-10
 
 ### Fixed

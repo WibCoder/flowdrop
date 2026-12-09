@@ -17,14 +17,12 @@
 - **一键筛选与串行队列下载**
   - 自动扫描当前页面已生成的音频/视频卡片，支持按关键词筛选、全选、反选、「仅未下载」、单条重试与随时停止。
   - 串行队列 + 可调间隔（`1.2s` ~ `4.0s`），避免高并发触发限流或内存 `blob:` 堆积。
-- **双站深度适配 + 多层兜底**
-  - **Flow Music**：支持 `WAV 无损` / `MP3`；优先通过浏览器同源直连下载并自动修复 `.AudioFormat.WAV` 原始 UUID 文件名为 `<曲名>_<8位ID>.wav`，接口变动时自动降级为页内 `fetch` 或页面菜单自动点击。
-  - **Google Flow**：默认锁定 **`720p 原始尺寸 (免点数)`**，显式规避消耗点数的 4K 超分选项；支持自动区分同提示词多版（`#1` / `#2`），并提供「滚动扫全页」发现懒加载卡片。
-- **按项目自动分目录归类**
-  - 支持在面板内填写 **项目文件夹**（如 `MyGame`），并按当前会话/项目 URL 自动记忆绑定：
-    - Flow Music → `Downloads/<项目名>/FlowMusic/<曲名>_<ID>.wav`
-    - Google Flow → `Downloads/<项目名>/GoogleFlow/<文件名>.mp4`
-  - 留空时自动识别当前页面的项目名或会话名（`Downloads/GoogleFlow/<项目名>/`、`Downloads/FlowMusic/<会话名>/`），支持实时保存路径预览。
+- **双站深度适配 + 插件内直出 WAV（零 FFmpeg / 零脚本）**
+  - **Flow Music**：支持 `WAV 无损` / `MP3`；优先同源直连并自动将 `.AudioFormat.WAV` 修复为 `<曲名>_<8位ID>.wav`，接口变动自动三级降级。
+  - **Google Flow**：默认锁定 **`720p 原始尺寸 (免点数)`**，显式避开扣点数的 4K 超分；**内置纯浏览器 MP4 自动转 16-bit PCM WAV**（调用 Chrome 原生 `decodeAudioData`，支持 `MP4 + 自动抽 WAV` / `仅保存 WAV` / `仅保存原 MP4` 三档切换及可选「裁静音」）。
+- **直写硬盘任意项目目录（突破 `Downloads` 限制）**
+  - 面板内置 **「📁 选择本地保存目录」**（基于浏览器原生 File System Access API），可直接把音频/视频落盘到任意盘符的工程目录（默认平铺直写，按页面 URL 记住绑定，支持一键复用上次目录）；未选目录时自动回退到 `Downloads/<项目名>/`。
+  - 配备顶部总进度条与单条实时字节/百分比进度条。
 - **网址 / 域名变动自动适应**
   - 内置匹配 `flowmusic.app`、`flowmusic.google`、`flow.google.com`、`labs.google/fx/tools/flow` 下的全部会话与项目路由，支持 SPA 无刷新切页自动重扫。
   - 若未来站点更换全新域名，只需在新页面点扩展图标 → **「在当前域名启用并记住」**，即可持久生效（DOM 特征识别 + 通用兜底模式）。
@@ -37,8 +35,9 @@
 flowdrop/
 ├── extension/              # Chrome / Edge 直接加载此目录
 │   ├── manifest.json       # Manifest V3 配置
-│   ├── background.js       # 下载路由、自动命名、自定义域名持久化
-│   ├── content.js          # Shadow DOM 悬浮面板 + 双站适配器
+│   ├── page_hook.js        # MAIN 世界轻量 Blob 捕获钩子（支持浏览器内转 WAV 与直写目录）
+│   ├── background.js       # 下载路由、进度回报、自动命名、自定义域名持久化
+│   ├── content.js          # Shadow DOM 悬浮面板 + 双站适配器 + 纯 JS WAV 编码器
 │   ├── popup.html          # 工具栏弹窗界面
 │   ├── popup.js            # 新域名一键授权与管理
 │   └── icons/              # 扩展图标 (16 / 48 / 128)

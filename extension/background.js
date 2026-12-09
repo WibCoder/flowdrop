@@ -1,6 +1,7 @@
 'use strict';
 
 const CUSTOM_SCRIPT_ID = 'flow-batch-custom-origins';
+const CUSTOM_HOOK_SCRIPT_ID = 'flow-batch-custom-origins-hook';
 const STORAGE_KEYS = {
   CUSTOM_ORIGINS: 'customOrigins',
   SETTINGS: 'settings',
@@ -13,6 +14,8 @@ const DEFAULT_SETTINGS = {
   googleFlowSubfolder: 'GoogleFlow',
   flowMusicFormat: 'wav',
   googleFlowQuality: '720p',
+  googleFlowAudioMode: 'mp4_and_wav', // 'mp4_and_wav' | 'wav_only' | 'mp4_only'
+  trimSilence: false,
   delayMs: 1800
 };
 
@@ -117,12 +120,24 @@ async function getCustomOrigins() {
 async function syncCustomContentScripts() {
   try {
     const origins = await getCustomOrigins();
-    const existing = await chrome.scripting.getRegisteredContentScripts({ ids: [CUSTOM_SCRIPT_ID] });
+    const existing = await chrome.scripting.getRegisteredContentScripts({
+      ids: [CUSTOM_SCRIPT_ID, CUSTOM_HOOK_SCRIPT_ID]
+    });
     if (existing && existing.length > 0) {
-      await chrome.scripting.unregisterContentScripts({ ids: [CUSTOM_SCRIPT_ID] });
+      await chrome.scripting.unregisterContentScripts({
+        ids: existing.map(s => s.id)
+      });
     }
     if (origins.length > 0) {
       await chrome.scripting.registerContentScripts([
+        {
+          id: CUSTOM_HOOK_SCRIPT_ID,
+          matches: origins,
+          js: ['page_hook.js'],
+          runAt: 'document_start',
+          world: 'MAIN',
+          persistAcrossSessions: true
+        },
         {
           id: CUSTOM_SCRIPT_ID,
           matches: origins,
@@ -398,6 +413,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         if (typeof msg.tabId === 'number') {
           await chrome.scripting.executeScript({
             target: { tabId: msg.tabId },
+            files: ['page_hook.js'],
+            world: 'MAIN'
+          });
+          await chrome.scripting.executeScript({
+            target: { tabId: msg.tabId },
             files: ['content.js']
           });
         }
@@ -433,6 +453,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.type === 'INJECT_INTO_TAB') {
     (async () => {
       try {
+        await chrome.scripting.executeScript({
+          target: { tabId: msg.tabId },
+          files: ['page_hook.js'],
+          world: 'MAIN'
+        });
         await chrome.scripting.executeScript({
           target: { tabId: msg.tabId },
           files: ['content.js']
