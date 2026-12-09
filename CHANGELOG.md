@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.1.0] - 2026-12-09
+
+### Added
+- Companion local auto-mover & Google Flow MP4 -> WAV extractor (`sync/flow_sync.py`, zero third-party Python deps, supports `--watch` and `--dry-run`).
+- `sync/routes.example.json` template (with `aliases` and per-project `mp4_to_wav` overrides) and Windows launchers (`sync/run_once.bat`, `sync/run_watch.bat`).
+
 ## [1.0.0] - 2026-12-09
 
 ### Added

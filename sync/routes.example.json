@@ -1,0 +1,28 @@
+{
+  "downloads_dir": "~/Downloads",
+  "mode": "move",
+  "poll_interval_sec": 2.0,
+  "stable_wait_sec": 1.5,
+  "ffmpeg_path": "ffmpeg",
+  "mp4_to_wav": {
+    "enabled": true,
+    "sample_rate": 48000,
+    "channels": 2,
+    "trim_silence": false,
+    "silence_threshold_db": -50.0,
+    "keep_original_mp4": true,
+    "wav_subfolder": "wav"
+  },
+  "projects": {
+    "MyProject": {
+      "aliases": [
+        "MyProject-SFX",
+        "MyProject-BGM"
+      ],
+      "flow_music_dest": "D:/workspaces/MyProject/assets/audio/bgm-raw",
+      "google_flow_dest": "D:/workspaces/MyProject/assets/audio/sfx-raw",
+      "wav_dest": "D:/workspaces/MyProject/assets/audio/sfx-wav",
+      "generic_dest": "D:/workspaces/MyProject/assets/downloads"
+    }
+  }
+}

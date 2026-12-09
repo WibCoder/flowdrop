@@ -39,6 +39,11 @@ flow-batch-downloader/
 │   ├── popup.html          # 工具栏弹窗界面
 │   ├── popup.js            # 新域名一键授权与管理
 │   └── icons/              # 扩展图标 (16 / 48 / 128)
+├── sync/                   # 可选：本机自动搬运 + Google Flow MP4 自动抽 WAV
+│   ├── flow_sync.py        # 零第三方依赖 Python 脚本（支持单次/监听/预览）
+│   ├── routes.example.json # 路由配置模板（复制为 routes.local.json 使用，已 gitignore）
+│   ├── run_once.bat        # Windows 双击搬运一次
+│   └── run_watch.bat       # Windows 双击持续监听
 ├── scripts/
 │   └── pack_release.py     # 一键打包 extension/ 为 dist/*.zip（用于 GitHub Releases）
 ├── CHANGELOG.md
@@ -69,6 +74,22 @@ flow-batch-downloader/
    - 选择导出格式/画质（Flow Music 默认 `WAV 无损`；Google Flow 默认 `720p 原始尺寸 (免点数)`）。
    - Google Flow 条目较多时，可先点 **「滚动扫全页」** 触发懒加载后再勾选下载。
    - 首次在 Google Flow 批量下载时，若地址栏出现「允许此网站下载多个文件」提示，点击 **「始终允许」** 即可。
+
+---
+
+## 可选：本机自动搬运 + Google Flow MP4 自动抽 WAV
+
+Chrome 扩展受浏览器沙箱限制，只能写到 `Downloads` 目录。若希望下载完**自动搬进硬盘对应工程目录**，并把 Google Flow 下载的 MP4 拟音视频**自动抽取为纯 WAV**，可使用内置的 `sync/flow_sync.py`（纯 Python 3 标准库，抽 WAV 需要本机安装 `ffmpeg`）：
+
+1. 复制 `sync/routes.example.json` 为 `sync/routes.local.json`（已加入 `.gitignore`，不会上传个人路径到 GitHub），填好你的项目目标路径。
+2. 运行方式：
+   - **预览模式（不改动文件）**：`python sync/flow_sync.py --dry-run`
+   - **单次搬运**：`python sync/flow_sync.py`（Windows 可直接双击 `sync/run_once.bat`）
+   - **持续后台监听**：`python sync/flow_sync.py --watch`（Windows 可直接双击 `sync/run_watch.bat`，改完配置自动热加载）
+3. 主要特性：
+   - 同时兼容两种目录结构：`Downloads/<项目名>/FlowMusic|GoogleFlow/` 与 `Downloads/GoogleFlow/<项目名或别名>/`。
+   - 自动忽略 `.crdownload` / `.tmp` 临时文件并等待文件大小稳定后再搬运；按 SHA-256 去重、不覆盖已有不同文件。
+   - 自动调用 `ffmpeg` 将 Google Flow 的 MP4 原子写出为 48kHz 16-bit PCM WAV（可选 `trim_silence` 裁静音、`keep_original_mp4` 是否保留原视频）。
 
 ---
 
