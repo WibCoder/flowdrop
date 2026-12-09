@@ -1,5 +1,10 @@
 # Changelog
 
+## [1.2.0] - 2026-12-10
+
+### Added
+- Real-time batch total progress bar (`总进度 X/N · %`) and per-item inline download progress bar with live byte/MB progress (`chrome.downloads.search` polling in `background.js`), plus smooth indeterminate animation and stage captions while Google Flow generates client-side `blob:` streams.
+
 ## [1.1.1] - 2026-12-10
 
 ### Fixed

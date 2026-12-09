@@ -22,6 +22,46 @@ const directDownloads = new Map(); // downloadId -> { filename, resolve, tabId, 
 const pendingRoutes = new Map(); // tabId -> { site, subfolder, prefix, preferredExt, expectedTitle, expiresAt }
 // Track UI-triggered downloads in flight
 const trackedUiDownloads = new Map(); // downloadId -> { tabId, filename }
+// Track active progress polling timers
+const progressPollers = new Map(); // downloadId -> intervalId
+
+function startProgressPolling(downloadId, tabId) {
+  if (typeof downloadId !== 'number' || typeof tabId !== 'number') return;
+  stopProgressPolling(downloadId);
+  const poll = () => {
+    chrome.downloads.search({ id: downloadId }, (items) => {
+      if (chrome.runtime.lastError || !items || !items.length) {
+        stopProgressPolling(downloadId);
+        return;
+      }
+      const it = items[0];
+      const received = Number(it.bytesReceived) || 0;
+      const total = Number(it.totalBytes) || 0;
+      const percent = total > 0 ? Math.min(100, Math.round((received / total) * 100)) : null;
+      chrome.tabs.sendMessage(tabId, {
+        type: 'DOWNLOAD_PROGRESS',
+        downloadId,
+        bytesReceived: received,
+        totalBytes: total,
+        percent
+      }).catch(() => {});
+      if (it.state && it.state !== 'in_progress') {
+        stopProgressPolling(downloadId);
+      }
+    });
+  };
+  poll();
+  const id = setInterval(poll, 250);
+  progressPollers.set(downloadId, id);
+}
+
+function stopProgressPolling(downloadId) {
+  const id = progressPollers.get(downloadId);
+  if (id !== undefined) {
+    clearInterval(id);
+    progressPollers.delete(downloadId);
+  }
+}
 
 function sanitizeSegment(name, fallback = 'item') {
   const cleaned = String(name || '')
@@ -173,6 +213,7 @@ chrome.downloads.onDeterminingFilename.addListener((item, suggest) => {
 
     const finalFilename = buildFinalPath(route.useSubfolder ? route.subfolder : '', baseName);
     trackedUiDownloads.set(item.id, { tabId, filename: finalFilename });
+    startProgressPolling(item.id, tabId);
 
     chrome.tabs.sendMessage(tabId, {
       type: 'DOWNLOAD_STARTED',
@@ -218,6 +259,7 @@ chrome.downloads.onChanged.addListener((delta) => {
   if (direct) {
     const state = delta.state && delta.state.current;
     if (state === 'complete' || state === 'interrupted') {
+      stopProgressPolling(delta.id);
       clearTimeout(direct.timer);
       directDownloads.delete(delta.id);
       direct.resolve({
@@ -236,6 +278,7 @@ chrome.downloads.onChanged.addListener((delta) => {
   if (tracked) {
     const state = delta.state && delta.state.current;
     if (state === 'complete' || state === 'interrupted') {
+      stopProgressPolling(delta.id);
       trackedUiDownloads.delete(delta.id);
       chrome.tabs.sendMessage(tracked.tabId, {
         type: 'DOWNLOAD_FINISHED',
@@ -266,6 +309,7 @@ function startDirectDownload({ url, filename, tabId, timeoutMs = 120000 }) {
           return;
         }
         const timer = setTimeout(() => {
+          stopProgressPolling(downloadId);
           if (directDownloads.has(downloadId)) {
             directDownloads.delete(downloadId);
             resolve({ ok: true, downloadId, filename, state: 'in_progress_timeout' });
@@ -273,6 +317,7 @@ function startDirectDownload({ url, filename, tabId, timeoutMs = 120000 }) {
         }, timeoutMs);
 
         directDownloads.set(downloadId, { filename, resolve, tabId, timer });
+        startProgressPolling(downloadId, tabId);
       }
     );
   });

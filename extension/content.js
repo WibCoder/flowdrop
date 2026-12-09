@@ -33,7 +33,9 @@
     downloadedKeys: new Set(),
     lastUrl: location.href,
     logText: '就绪：点击「扫描」或直接勾选后一键下载',
-    pendingDownloadWaiter: null
+    pendingDownloadWaiter: null,
+    activeItem: null,
+    batch: { total: 0, completed: 0, ok: 0, fail: 0 }
   };
 
   let uidCounter = 1;
@@ -669,6 +671,7 @@
 
     // Layer 1: Direct chrome.downloads via background (cookies included, zero RAM bloat)
     if (item.songId) {
+      setItemProgress(item, null, `直连下载中 (${fmt.toUpperCase()})...`);
       setLog(`下载中 (直连): ${item.title} [${fmt.toUpperCase()}]`);
       const res = await chrome.runtime.sendMessage({
         type: 'DOWNLOAD_DIRECT',
@@ -683,6 +686,7 @@
     // Layer 2: Same-origin fetch inside page context -> blob -> <a download>
     if (item.songId) {
       try {
+        setItemProgress(item, null, '页内拉取音频流...');
         setLog(`切换页内流下载: ${item.title}`);
         const resp = await fetch(apiUrl, { credentials: 'include' });
         if (resp.ok) {
@@ -808,6 +812,7 @@
     // Clean any open menu first
     await closeOpenMenus();
 
+    setItemProgress(item, 15, '定位卡片并打开菜单...');
     setLog(`准备触发下载: ${item.title}`);
 
     let moreBtn = null;
@@ -881,6 +886,7 @@
       const earlyWaiter = waitForBackgroundDownload(18000, 45000);
 
       // Open resolution submenu via hover -> ArrowRight -> click (never double-toggle)
+      setItemProgress(item, 35, '展开画质子菜单...');
       dispatchPointerHover(dlMenuItem);
       let qualityItem = await waitFor(() => pickGoogleFlowQualityMenuItem(quality), 800, 80);
 
@@ -897,6 +903,7 @@
 
       if (qualityItem) {
         const qLabel = getMenuItemLabel(qualityItem);
+        setItemProgress(item, null, `等待网页生成流 (${qLabel})...`);
         setLog(`正在导出 (${qLabel}): ${item.title}`);
         try { qualityItem.click(); } catch (_) { dispatchRealClick(qualityItem); }
         const res = await earlyWaiter.awaitResult();
@@ -904,6 +911,7 @@
         return res;
       } else {
         // Might have directly started download (e.g. static image with no submenu)
+        setItemProgress(item, null, '等待浏览器写入文件...');
         const res = await earlyWaiter.awaitResult();
         await closeOpenMenus();
         return res;
@@ -950,9 +958,71 @@
     return waiter.awaitResult();
   }
 
+  function formatBytes(bytes) {
+    const n = Number(bytes) || 0;
+    if (n < 1024) return `${n} B`;
+    if (n < 1024 * 1024) return `${(n / 1024).toFixed(0)} KB`;
+    return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+  }
+
+  function setItemProgress(item, percent, label) {
+    if (!item) return;
+    item.progressPercent = typeof percent === 'number' ? Math.max(0, Math.min(100, Math.round(percent))) : null;
+    if (typeof label === 'string') item.progressLabel = label;
+    updateProgressBarsOnly();
+  }
+
+  function updateProgressBarsOnly() {
+    // 1. Update batch top progress bar
+    if (dom.batchProgWrap && dom.batchProgFill && dom.batchProgText) {
+      const b = state.batch;
+      const show = state.running || (b.total > 0 && b.completed > 0);
+      dom.batchProgWrap.classList.toggle('hidden', !show);
+      if (show && b.total > 0) {
+        const activeFrac = state.running && state.activeItem && typeof state.activeItem.progressPercent === 'number'
+          ? state.activeItem.progressPercent / 100
+          : (state.running ? 0.15 : 0);
+        const pct = Math.min(100, Math.round(((b.completed + activeFrac) / b.total) * 100));
+        dom.batchProgFill.style.width = `${pct}%`;
+        dom.batchProgText.textContent = state.running
+          ? `总进度 ${Math.min(b.completed + 1, b.total)}/${b.total}（成功 ${b.ok}，失败 ${b.fail}） · ${pct}%`
+          : `本轮完成 ${b.completed}/${b.total}（成功 ${b.ok}，失败 ${b.fail}） · 100%`;
+      }
+    }
+
+    // 2. Update active item's inline progress bar in-place (no list re-render)
+    const active = state.activeItem;
+    if (!active || !dom.list) return;
+    const row = dom.list.querySelector(`[data-item-id="${CSS.escape(active.id)}"]`);
+    if (!row) return;
+
+    const fill = row.querySelector('.item-prog-fill');
+    const lbl = row.querySelector('.item-prog-label');
+    const badge = row.querySelector('.st');
+
+    if (fill) {
+      if (typeof active.progressPercent === 'number') {
+        fill.classList.remove('indeterminate');
+        fill.style.width = `${active.progressPercent}%`;
+      } else {
+        fill.classList.add('indeterminate');
+        fill.style.width = '40%';
+      }
+    }
+    if (lbl && active.progressLabel) {
+      lbl.textContent = active.progressLabel;
+    }
+    if (badge && active.status === 'downloading') {
+      badge.textContent = typeof active.progressPercent === 'number' ? `${active.progressPercent}%` : '下载中';
+    }
+  }
+
   async function downloadSingleItem(item) {
     item.status = 'downloading';
     item.error = '';
+    item.progressPercent = null;
+    item.progressLabel = '准备下载...';
+    state.activeItem = item;
     render();
 
     let res;
@@ -968,13 +1038,18 @@
       item.status = 'done';
       item.checked = false;
       item.error = '';
+      item.progressPercent = 100;
+      item.progressLabel = '';
       await markDownloaded(item.key);
       setLog(`已完成 ✓ ${item.title}`);
     } else {
       item.status = 'error';
       item.error = (res && res.error) || '下载失败';
+      item.progressPercent = null;
+      item.progressLabel = '';
       setLog(`失败 ✕ ${item.title}：${item.error}`);
     }
+    state.activeItem = null;
     render();
     return res;
   }
@@ -989,20 +1064,21 @@
 
     state.running = true;
     state.stopRequested = false;
-    let okCount = 0;
-    let failCount = 0;
+    state.batch = { total: queue.length, completed: 0, ok: 0, fail: 0 };
     render();
 
     for (let i = 0; i < queue.length; i++) {
       if (state.stopRequested) {
-        setLog(`已手动停止（已完成 ${okCount}，失败 ${failCount}）`);
+        setLog(`已手动停止（已完成 ${state.batch.ok}，失败 ${state.batch.fail}）`);
         break;
       }
       const item = queue[i];
       setLog(`[${i + 1}/${queue.length}] 开始下载：${item.title}`);
       const res = await downloadSingleItem(item);
-      if (res && res.ok) okCount++;
-      else failCount++;
+      state.batch.completed++;
+      if (res && res.ok) state.batch.ok++;
+      else state.batch.fail++;
+      updateProgressBarsOnly();
 
       if (i < queue.length - 1 && !state.stopRequested) {
         await sleep(Math.max(500, Number(state.settings.delayMs) || 1800));
@@ -1011,7 +1087,7 @@
 
     state.running = false;
     if (!state.stopRequested) {
-      setLog(`批量任务完成：成功 ${okCount}，失败 ${failCount}`);
+      setLog(`批量任务完成：成功 ${state.batch.ok}，失败 ${state.batch.fail}`);
     }
     state.stopRequested = false;
     render();
@@ -1125,6 +1201,51 @@
         .item-title { color: #f8fafc; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
         .item-sub { font-size: 11px; color: #94a3b8; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
         .item-err { font-size: 11px; color: #f87171; margin-top: 2px; }
+        .batch-prog {
+          display: flex; flex-direction: column; gap: 4px;
+          padding-top: 2px;
+        }
+        .batch-prog-text {
+          font-size: 11px; color: #cbd5e1;
+          display: flex; justify-content: space-between;
+        }
+        .prog-track {
+          position: relative; width: 100%; height: 5px;
+          background: rgba(148,163,184,0.18); border-radius: 999px; overflow: hidden;
+        }
+        .prog-fill {
+          height: 100%; width: 0%;
+          background: linear-gradient(90deg, #2563eb, #06b6d4, #38bdf8);
+          border-radius: 999px;
+          transition: width 0.22s ease;
+        }
+        .item-prog-wrap {
+          margin-top: 5px; display: flex; flex-direction: column; gap: 3px;
+        }
+        .item-prog-track {
+          position: relative; width: 100%; height: 4px;
+          background: rgba(148,163,184,0.2); border-radius: 999px; overflow: hidden;
+        }
+        .item-prog-fill {
+          height: 100%; width: 0%;
+          background: linear-gradient(90deg, #2563eb, #06b6d4, #38bdf8);
+          border-radius: 999px;
+          transition: width 0.2s ease;
+        }
+        .item-prog-fill.indeterminate {
+          position: absolute; top: 0; left: -40%; width: 42% !important;
+          animation: fbdSlide 1.15s infinite ease-in-out;
+          transition: none;
+        }
+        @keyframes fbdSlide {
+          0% { left: -42%; }
+          100% { left: 105%; }
+        }
+        .item-prog-label {
+          font-size: 10.5px; color: #7dd3fc;
+          font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+          white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+        }
         .st { font-size: 11px; padding: 2px 6px; border-radius: 5px; flex-shrink: 0; }
         .st-idle { color: #94a3b8; }
         .st-downloading { background: rgba(56,189,248,0.18); color: #38bdf8; }
@@ -1198,6 +1319,11 @@
             <button class="btn btn-primary" id="btnStart">一键下载 (0)</button>
             <button class="btn btn-danger hidden" id="btnStop">停止</button>
           </div>
+
+          <div class="batch-prog hidden" id="batchProgWrap">
+            <div class="batch-prog-text" id="batchProgText">总进度 0/0</div>
+            <div class="prog-track"><div class="prog-fill" id="batchProgFill"></div></div>
+          </div>
         </div>
 
         <div class="list" id="list"></div>
@@ -1227,6 +1353,9 @@
     dom.btnNone = shadow.getElementById('btnNone');
     dom.btnStart = shadow.getElementById('btnStart');
     dom.btnStop = shadow.getElementById('btnStop');
+    dom.batchProgWrap = shadow.getElementById('batchProgWrap');
+    dom.batchProgText = shadow.getElementById('batchProgText');
+    dom.batchProgFill = shadow.getElementById('batchProgFill');
     dom.list = shadow.getElementById('list');
     dom.logEl = shadow.getElementById('log');
 
@@ -1378,6 +1507,7 @@
       for (const item of filtered) {
         const row = document.createElement('div');
         row.className = 'item';
+        row.dataset.itemId = item.id;
 
         const chk = document.createElement('input');
         chk.type = 'checkbox';
@@ -1402,6 +1532,31 @@
         s.textContent = item.subtitle || '';
         info.appendChild(s);
 
+        if (item.status === 'downloading') {
+          const pWrap = document.createElement('div');
+          pWrap.className = 'item-prog-wrap';
+
+          const track = document.createElement('div');
+          track.className = 'item-prog-track';
+
+          const fill = document.createElement('div');
+          fill.className = 'item-prog-fill';
+          if (typeof item.progressPercent === 'number') {
+            fill.style.width = `${item.progressPercent}%`;
+          } else {
+            fill.classList.add('indeterminate');
+          }
+          track.appendChild(fill);
+
+          const lbl = document.createElement('div');
+          lbl.className = 'item-prog-label';
+          lbl.textContent = item.progressLabel || '下载中...';
+
+          pWrap.appendChild(track);
+          pWrap.appendChild(lbl);
+          info.appendChild(pWrap);
+        }
+
         if (item.error) {
           const e = document.createElement('div');
           e.className = 'item-err';
@@ -1413,8 +1568,9 @@
         st.className = `st st-${item.status}`;
         st.textContent =
           item.status === 'done' ? '✓ 已下' :
-          item.status === 'downloading' ? '下载中' :
-          item.status === 'error' ? '失败' : '';
+          item.status === 'downloading'
+            ? (typeof item.progressPercent === 'number' ? `${item.progressPercent}%` : '下载中')
+            : item.status === 'error' ? '失败' : '';
 
         const miniBtn = document.createElement('button');
         miniBtn.className = 'mini-dl';
@@ -1431,6 +1587,7 @@
       }
     }
 
+    updateProgressBarsOnly();
     dom.logEl.textContent = state.logText;
   }
 
@@ -1488,11 +1645,30 @@
     }
 
     if (msg.type === 'DOWNLOAD_STARTED') {
+      if (state.activeItem) {
+        setItemProgress(state.activeItem, null, '已开始写入磁盘...');
+      }
       if (state.pendingDownloadWaiter) state.pendingDownloadWaiter.onStart(msg);
       return;
     }
 
+    if (msg.type === 'DOWNLOAD_PROGRESS') {
+      if (state.activeItem && state.activeItem.status === 'downloading') {
+        const rec = formatBytes(msg.bytesReceived);
+        if (typeof msg.percent === 'number' && msg.totalBytes > 0) {
+          const tot = formatBytes(msg.totalBytes);
+          setItemProgress(state.activeItem, msg.percent, `${msg.percent}% · ${rec} / ${tot}`);
+        } else {
+          setItemProgress(state.activeItem, null, `已接收 ${rec}...`);
+        }
+      }
+      return;
+    }
+
     if (msg.type === 'DOWNLOAD_FINISHED') {
+      if (state.activeItem && msg.state === 'complete') {
+        setItemProgress(state.activeItem, 100, '100% · 已完成');
+      }
       if (state.pendingDownloadWaiter) state.pendingDownloadWaiter.onFinish(msg);
       return;
     }
