@@ -57,10 +57,10 @@ flowdrop/
 
 无需构建工具，30 秒直接加载：
 
-1. 克隆或下载本仓库到本地。
+1. 前往本仓库右侧 **[Releases](https://github.com/WibCoder/flowdrop/releases)** 下载最新 `flowdrop-v*.zip` 并解压（或直接 `git clone` 本仓库）。
 2. 在 Chrome 打开 `chrome://extensions`（Edge 打开 `edge://extensions`）。
 3. 开启右上角 **开发者模式（Developer mode）**。
-4. 点击 **加载已解压的扩展程序（Load unpacked）**，选择本仓库中的 **`extension`** 文件夹。
+4. 点击 **加载已解压的扩展程序（Load unpacked）**，选择解压后的文件夹（若为 `git clone`，选择仓库中的 **`extension`** 文件夹）。
 
 ---
 
