@@ -1,5 +1,10 @@
 # Changelog
 
+## [2.0.1] - 2026-12-10
+
+### Added
+- Added **`📂 打开`** directory button next to the local folder picker: opens the exact last-downloaded folder in Explorer when using `Downloads` (`chrome.downloads.show` / `showDefaultFolder`), or opens a native file dialog directly inside the chosen local folder (`showOpenFilePicker({ startIn })`) when a custom directory is selected.
+
 ## [2.0.0] - 2026-12-10
 
 ### Added

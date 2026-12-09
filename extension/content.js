@@ -893,6 +893,33 @@
     render();
   }
 
+  async function openCurrentDirectory() {
+    if (state.customDirHandle) {
+      if (typeof window.showOpenFilePicker === 'function') {
+        try {
+          setLog(`已打开目录「${state.customDirHandle.name}」窗口（可直接查看或右键打开所在文件夹）`);
+          await window.showOpenFilePicker({
+            startIn: state.customDirHandle,
+            multiple: false
+          });
+        } catch (err) {
+          if (err && err.name === 'AbortError') return;
+          setLog(`打开目录窗口失败：${String(err && err.message ? err.message : err)}`);
+        }
+        return;
+      }
+      setLog(`当前目录：📁 ${state.customDirHandle.name}（浏览器不支持直接定位窗口，正在打开默认下载目录）`);
+    }
+    try {
+      const res = await chrome.runtime.sendMessage({ type: 'OPEN_DOWNLOAD_FOLDER' });
+      if (res && res.ok) {
+        setLog(res.mode === 'item' ? '已在资源管理器中打开本次下载所在目录' : '已在资源管理器中打开默认 Downloads 目录');
+      }
+    } catch (err) {
+      setLog(`打开目录失败：${String(err && err.message ? err.message : err)}`);
+    }
+  }
+
   async function ensureDirHandlePermission(handle) {
     if (!handle) return false;
     try {
@@ -2043,6 +2070,7 @@
             <button class="btn-dir" id="btnPickDir" title="直接选择硬盘任意项目目录（突破 Downloads 限制）">📁 选择本地保存目录...</button>
             <button class="btn btn-ghost hidden" id="btnUseLastDir" title="复用上次选择的目录"></button>
             <button class="btn btn-ghost hidden" id="btnClearDir" title="恢复保存到默认 Downloads">✕</button>
+            <button class="btn btn-ghost" id="btnOpenDir" title="在系统文件窗口中打开当前保存目录">📂 打开</button>
           </div>
 
           <div class="row" id="projectRow">
@@ -2096,14 +2124,15 @@
     dom.btnPickDir = shadow.getElementById('btnPickDir');
     dom.btnUseLastDir = shadow.getElementById('btnUseLastDir');
     dom.btnClearDir = shadow.getElementById('btnClearDir');
+    dom.btnOpenDir = shadow.getElementById('btnOpenDir');
     dom.projectRow = shadow.getElementById('projectRow');
     dom.txtProject = shadow.getElementById('txtProject');
     dom.btnUseLastProj = shadow.getElementById('btnUseLastProj');
     dom.pathPreview = shadow.getElementById('pathPreview');
 
     if (dom.verTag) dom.verTag.textContent = `v${EXT_VERSION}`;
-    if (typeof window.showDirectoryPicker !== 'function' && dom.dirPickerRow) {
-      dom.dirPickerRow.classList.add('hidden');
+    if (typeof window.showDirectoryPicker !== 'function' && dom.btnPickDir) {
+      dom.btnPickDir.classList.add('hidden');
     }
     dom.txtFilter = shadow.getElementById('txtFilter');
     dom.btnScrollScan = shadow.getElementById('btnScrollScan');
@@ -2159,6 +2188,7 @@
     dom.btnPickDir.addEventListener('click', () => pickCustomDirectory());
     dom.btnUseLastDir.addEventListener('click', () => useLastCustomDirectory());
     dom.btnClearDir.addEventListener('click', () => clearCustomDirectory());
+    dom.btnOpenDir.addEventListener('click', () => openCurrentDirectory());
 
     dom.txtProject.addEventListener('input', () => {
       setProjectFolderForCurrentPage(dom.txtProject.value);

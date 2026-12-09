@@ -27,6 +27,17 @@ const pendingRoutes = new Map(); // tabId -> { site, subfolder, prefix, preferre
 const trackedUiDownloads = new Map(); // downloadId -> { tabId, filename }
 // Track active progress polling timers
 const progressPollers = new Map(); // downloadId -> intervalId
+// Track latest download ID per tab (and globally) for "Open Folder" button
+const lastDownloadByTab = new Map(); // tabId -> downloadId
+let lastGlobalDownloadId = null;
+
+function rememberDownloadId(tabId, downloadId) {
+  if (typeof downloadId !== 'number') return;
+  lastGlobalDownloadId = downloadId;
+  if (typeof tabId === 'number') {
+    lastDownloadByTab.set(tabId, downloadId);
+  }
+}
 
 function startProgressPolling(downloadId, tabId) {
   if (typeof downloadId !== 'number' || typeof tabId !== 'number') return;
@@ -232,6 +243,7 @@ chrome.downloads.onDeterminingFilename.addListener((item, suggest) => {
 
     const finalFilename = buildFinalPath(route.useSubfolder ? route.subfolder : '', baseName);
     trackedUiDownloads.set(item.id, { tabId, filename: finalFilename });
+    rememberDownloadId(tabId, item.id);
     startProgressPolling(item.id, tabId);
 
     chrome.tabs.sendMessage(tabId, {
@@ -336,6 +348,7 @@ function startDirectDownload({ url, filename, tabId, timeoutMs = 120000 }) {
         }, timeoutMs);
 
         directDownloads.set(downloadId, { filename, resolve, tabId, timer });
+        rememberDownloadId(tabId, downloadId);
         startProgressPolling(downloadId, tabId);
       }
     );
@@ -448,6 +461,26 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.type === 'LIST_CUSTOM_ORIGINS') {
     getCustomOrigins().then(origins => sendResponse({ ok: true, origins }));
     return true;
+  }
+
+  if (msg.type === 'OPEN_DOWNLOAD_FOLDER') {
+    const tabId = sender.tab ? sender.tab.id : msg.tabId;
+    const candidateId = (typeof tabId === 'number' && lastDownloadByTab.get(tabId)) || lastGlobalDownloadId;
+    if (typeof candidateId === 'number') {
+      chrome.downloads.search({ id: candidateId }, (items) => {
+        if (!chrome.runtime.lastError && items && items.length && items[0].exists !== false) {
+          chrome.downloads.show(candidateId);
+          sendResponse({ ok: true, mode: 'item' });
+        } else {
+          chrome.downloads.showDefaultFolder();
+          sendResponse({ ok: true, mode: 'default' });
+        }
+      });
+      return true;
+    }
+    chrome.downloads.showDefaultFolder();
+    sendResponse({ ok: true, mode: 'default' });
+    return;
   }
 
   if (msg.type === 'INJECT_INTO_TAB') {
