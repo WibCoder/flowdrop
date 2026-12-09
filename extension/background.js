@@ -157,6 +157,10 @@ function matchOriginFromDownload(item) {
   return '';
 }
 
+function isTrustedMediaCdn(origin) {
+  return /https:\/\/[^/]*(googleusercontent\.com|googleapis\.com|googlevideo\.com|gvt1\.com|flowmusic\.app)$/i.test(origin || '');
+}
+
 function findMatchingPendingRoute(item) {
   const now = Date.now();
   const dlOrigin = matchOriginFromDownload(item);
@@ -168,7 +172,7 @@ function findMatchingPendingRoute(item) {
       pendingRoutes.delete(tabId);
       continue;
     }
-    if (!dlOrigin || !route.origin || route.origin === dlOrigin) {
+    if (!dlOrigin || !route.origin || route.origin === dlOrigin || isTrustedMediaCdn(dlOrigin)) {
       matchedTabId = tabId;
       matchedRoute = route;
       break;

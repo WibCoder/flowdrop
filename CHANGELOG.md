@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.2.1] - 2026-12-10
+
+### Fixed
+- Implemented Chromium HitTest-style `deepHover()` (fires non-bubbling `pointerenter`/`mouseenter` across `elementFromPoint` -> target -> ancestor wrappers & clears previous card hover) so Google Flow mounts `更多选项` on every card AND opens the `下载` submenu wrapper reliably.
+- Added right-click (`contextmenu`) fallback on Google Flow cards when hover overlay does not mount.
+- Triggered full pointer+mouse+click (plus `Enter` backup) on resolution submenu items (`720p 原始尺寸`) and surfaced explicit submenu diagnostics on failure.
+- Expanded `background.js` pending-route matcher to cover Google media CDN origins (`googleapis.com`, `googleusercontent.com`, etc.).
+
 ## [1.2.0] - 2026-12-10
 
 ### Added

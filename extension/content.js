@@ -73,6 +73,8 @@
     return rect.width > 0 && rect.height > 0;
   }
 
+  let lastHoveredChain = [];
+
   function dispatchPointerHover(el) {
     if (!el) return;
     const rect = el.getBoundingClientRect();
@@ -86,6 +88,111 @@
     try { el.dispatchEvent(new MouseEvent('mouseover', base)); } catch (_) {}
     try { el.dispatchEvent(new MouseEvent('mousemove', base)); } catch (_) {}
     try { el.dispatchEvent(new PointerEvent('pointermove', pBase)); } catch (_) {}
+  }
+
+  function clearPreviousHover() {
+    if (!lastHoveredChain.length) return;
+    for (const el of lastHoveredChain) {
+      if (!el || !el.isConnected) continue;
+      const base = { bubbles: false, cancelable: false, view: window, clientX: 0, clientY: 0 };
+      const pBase = { ...base, pointerId: 1, pointerType: 'mouse', isPrimary: true };
+      try { el.dispatchEvent(new PointerEvent('pointerout', { ...pBase, bubbles: true })); } catch (_) {}
+      try { el.dispatchEvent(new MouseEvent('mouseout', { ...base, bubbles: true })); } catch (_) {}
+      try { el.dispatchEvent(new PointerEvent('pointerleave', pBase)); } catch (_) {}
+      try { el.dispatchEvent(new MouseEvent('mouseleave', base)); } catch (_) {}
+    }
+    lastHoveredChain = [];
+  }
+
+  // Emulate real Chromium HitTest hover: fires non-bubbling pointerenter/mouseenter
+  // across the full elementFromPoint -> target -> parent ancestor chain (up to 4 levels)
+  // AND key inner elements so Angular/React listeners on wrappers always fire.
+  function deepHover(el, ancestorLevels = 3) {
+    if (!el || !el.isConnected) return;
+    const rect = el.getBoundingClientRect();
+    const x = rect.left + Math.max(4, rect.width / 2);
+    const y = rect.top + Math.max(4, rect.height / 2);
+    const base = { bubbles: true, cancelable: true, view: window, clientX: x, clientY: y };
+    const pBase = { ...base, pointerId: 1, pointerType: 'mouse', isPrimary: true };
+
+    const hitEl = document.elementFromPoint(x, y);
+    const deepest = (hitEl && (el.contains(hitEl) || hitEl.contains(el))) ? hitEl : el;
+
+    const chain = [];
+    const seen = new Set();
+    const pushUnique = (node) => {
+      if (node && node.nodeType === 1 && !seen.has(node) && !node.closest('#flow-batch-dl-root')) {
+        seen.add(node);
+        chain.push(node);
+      }
+    };
+
+    // Walk up from deepest hit element through el and up to `ancestorLevels` above el
+    let cur = deepest;
+    while (cur && cur !== document.body && cur !== document.documentElement) {
+      pushUnique(cur);
+      if (cur === el) break;
+      cur = cur.parentElement;
+    }
+    pushUnique(el);
+    let anc = el.parentElement;
+    for (let i = 0; i < ancestorLevels && anc && anc !== document.body; i++) {
+      pushUnique(anc);
+      anc = anc.parentElement;
+    }
+    // Also include immediate visual children (img/video/wrappers)
+    const innerNodes = Array.from(el.querySelectorAll('img, video, div, span, a, button')).slice(0, 12);
+    for (const child of innerNodes) pushUnique(child);
+
+    // Fire bubbling over/move on deepest hit target
+    try { deepest.dispatchEvent(new PointerEvent('pointerover', pBase)); } catch (_) {}
+    try { deepest.dispatchEvent(new MouseEvent('mouseover', base)); } catch (_) {}
+    try { deepest.dispatchEvent(new PointerEvent('pointermove', pBase)); } catch (_) {}
+    try { deepest.dispatchEvent(new MouseEvent('mousemove', base)); } catch (_) {}
+
+    // Fire non-bubbling enter on every node in the chain
+    for (const node of chain) {
+      try { node.dispatchEvent(new PointerEvent('pointerenter', { ...pBase, bubbles: false })); } catch (_) {}
+      try { node.dispatchEvent(new MouseEvent('mouseenter', { ...base, bubbles: false })); } catch (_) {}
+    }
+
+    lastHoveredChain = chain;
+  }
+
+  function findMoreOptionsNearCard(card) {
+    if (!card || !card.isConnected) return null;
+    const isMoreBtn = (b) =>
+      /更多选项|More options|more_vert/i.test(
+        (b.getAttribute('aria-label') || '') + ' ' + (b.innerText || b.textContent || '')
+      );
+    const searchRoots = [card, card.parentElement].filter(Boolean);
+    for (const root of searchRoots) {
+      const btns = Array.from(root.querySelectorAll('button')).filter((b) => !b.closest('#flow-batch-dl-root'));
+      const exact = btns.find(isMoreBtn);
+      if (exact) return exact;
+      const popupBtn = btns.find((b) => b.getAttribute('aria-haspopup') === 'menu');
+      if (popupBtn) return popupBtn;
+    }
+    return null;
+  }
+
+  async function openMenuByContextMenu(card) {
+    if (!card || !card.isConnected) return [];
+    const rect = card.getBoundingClientRect();
+    const x = rect.left + Math.max(8, rect.width / 2);
+    const y = rect.top + Math.max(8, rect.height / 2);
+    const hit = document.elementFromPoint(x, y) || card;
+    const target = card.contains(hit) ? hit : card;
+    const ev = new MouseEvent('contextmenu', {
+      bubbles: true, cancelable: true, view: window,
+      button: 2, buttons: 2, clientX: x, clientY: y
+    });
+    try { target.dispatchEvent(ev); } catch (_) {}
+    const items = await waitFor(() => {
+      const list = getVisibleMenuItems();
+      return list.length > 0 ? list : null;
+    }, 800, 80);
+    return items || [];
   }
 
   function dispatchRealClick(el) {
@@ -828,34 +935,48 @@
       }
 
       card.scrollIntoView({ behavior: 'instant', block: 'center' });
-      await sleep(280);
+      await sleep(300);
 
-      // Hover card & inner thumbnail to reveal hover toolbar
-      dispatchPointerHover(card);
-      const innerTarget = card.querySelector('img, video, [aria-label*="缩略图"], [aria-label*="视频"], [aria-label*="thumbnail" i]') || card.firstElementChild;
-      if (innerTarget) dispatchPointerHover(innerTarget);
-      await sleep(380);
+      // Clear previous card hover so Google Flow mounts this card's overlay toolbar
+      clearPreviousHover();
+      await sleep(80);
+      deepHover(card, 3);
+      await sleep(350);
 
-      moreBtn = await waitFor(() => {
-        const btns = Array.from(card.querySelectorAll('button'));
-        return (
-          btns.find((b) => /更多选项|More options/i.test((b.getAttribute('aria-label') || '') + ' ' + (b.innerText || b.textContent || ''))) ||
-          btns.find((b) => b.getAttribute('aria-haspopup') === 'menu')
-        );
-      }, 2500, 120);
+      moreBtn = await waitFor(() => findMoreOptionsNearCard(card), 1600, 100);
 
       if (!moreBtn) {
-        dispatchPointerHover(card);
-        await sleep(400);
-        const btns = Array.from(card.querySelectorAll('button'));
-        moreBtn = btns.find((b) => /更多选项|More options/i.test((b.getAttribute('aria-label') || '') + ' ' + (b.innerText || b.textContent || '')));
+        // Retry hover at top-right corner of card (where overlay buttons live) + focus
+        const rect = card.getBoundingClientRect();
+        const innerTarget = card.querySelector('img, video, [aria-label*="缩略图"], [aria-label*="视频"], [aria-label*="thumbnail" i]') || card;
+        deepHover(innerTarget, 4);
+        try {
+          innerTarget.dispatchEvent(new MouseEvent('mousemove', {
+            bubbles: true, cancelable: true, view: window,
+            clientX: rect.right - 24, clientY: rect.top + 24
+          }));
+          innerTarget.dispatchEvent(new PointerEvent('pointermove', {
+            bubbles: true, cancelable: true, view: window, pointerId: 1, pointerType: 'mouse', isPrimary: true,
+            clientX: rect.right - 24, clientY: rect.top + 24
+          }));
+          card.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+        } catch (_) {}
+        await sleep(350);
+        moreBtn = await waitFor(() => findMoreOptionsNearCard(card), 1200, 100);
       }
 
-      if (!moreBtn) {
-        return { ok: false, error: '悬停后未找到「更多选项」按钮（请确保卡片已生成完成）' };
+      let menuItems = [];
+      if (moreBtn) {
+        menuItems = await openMenuFromButton(moreBtn);
+      } else {
+        // Fallback: right-click contextmenu on the card (works even when hover toolbar didn't mount!)
+        setItemProgress(item, 20, '尝试右键菜单打开...');
+        menuItems = await openMenuByContextMenu(card);
+        if (!menuItems.length) {
+          return { ok: false, error: '悬停与右键均未唤出菜单（建议把鼠标移开浮窗后再试）' };
+        }
       }
 
-      const menuItems = await openMenuFromButton(moreBtn);
       const dlMenuItem = menuItems.find(matchesDownloadMenuItem) || await waitFor(() => {
         return getVisibleMenuItems().find(matchesDownloadMenuItem);
       }, 1500, 100);
@@ -880,24 +1001,24 @@
         subfolder: sub,
         expectedTitle: item.rawTitle || item.title,
         preferredExt: quality === 'gif' ? 'gif' : 'mp4',
-        ttlMs: 35000
+        ttlMs: 40000
       });
 
-      const earlyWaiter = waitForBackgroundDownload(18000, 45000);
+      const earlyWaiter = waitForBackgroundDownload(22000, 50000);
 
-      // Open resolution submenu via hover -> ArrowRight -> click (never double-toggle)
+      // Open resolution submenu via deepHover (hits both menuitem AND its parent wrapper!) -> ArrowRight -> click
       setItemProgress(item, 35, '展开画质子菜单...');
-      dispatchPointerHover(dlMenuItem);
-      let qualityItem = await waitFor(() => pickGoogleFlowQualityMenuItem(quality), 800, 80);
+      deepHover(dlMenuItem, 2);
+      let qualityItem = await waitFor(() => pickGoogleFlowQualityMenuItem(quality), 900, 80);
 
       if (!qualityItem) {
         try { dlMenuItem.focus({ preventScroll: true }); } catch (_) {}
         pressKey(dlMenuItem, 'ArrowRight');
-        qualityItem = await waitFor(() => pickGoogleFlowQualityMenuItem(quality), 700, 80);
+        qualityItem = await waitFor(() => pickGoogleFlowQualityMenuItem(quality), 800, 80);
       }
 
       if (!qualityItem) {
-        try { dlMenuItem.click(); } catch (_) {}
+        dispatchRealClick(dlMenuItem);
         qualityItem = await waitFor(() => pickGoogleFlowQualityMenuItem(quality), 1000, 80);
       }
 
@@ -905,16 +1026,33 @@
         const qLabel = getMenuItemLabel(qualityItem);
         setItemProgress(item, null, `等待网页生成流 (${qLabel})...`);
         setLog(`正在导出 (${qLabel}): ${item.title}`);
-        try { qualityItem.click(); } catch (_) { dispatchRealClick(qualityItem); }
+        // Full pointer+mouse+click sequence (matches Playwright page.mouse.click for Radix/Angular!)
+        dispatchRealClick(qualityItem);
+        await sleep(300);
+        // If menu item is still visible and connected, also send Enter as backup
+        if (qualityItem.isConnected && isVisible(qualityItem)) {
+          try { qualityItem.focus({ preventScroll: true }); } catch (_) {}
+          pressKey(qualityItem, 'Enter');
+        }
         const res = await earlyWaiter.awaitResult();
         await closeOpenMenus();
         return res;
       } else {
-        // Might have directly started download (e.g. static image with no submenu)
-        setItemProgress(item, null, '等待浏览器写入文件...');
-        const res = await earlyWaiter.awaitResult();
+        // Submenu did not open — wait briefly in case clicking "下载" directly started a download (e.g. image)
+        const quickRes = await Promise.race([
+          earlyWaiter.awaitResult(),
+          sleep(3500).then(() => ({ timeoutQuick: true }))
+        ]);
+        if (quickRes && !quickRes.timeoutQuick) {
+          await closeOpenMenus();
+          return quickRes;
+        }
+        const visibleLabels = getVisibleMenuItems().map(getMenuItemLabel).filter(Boolean).slice(0, 8).join(', ');
         await closeOpenMenus();
-        return res;
+        return {
+          ok: false,
+          error: `未展开画质子菜单（目标: ${quality}；当前可见项: ${visibleLabels || '无'}）`
+        };
       }
     }
 
