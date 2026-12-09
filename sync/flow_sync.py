@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Flow Batch Downloader - Local Auto-Mover & Google Flow MP4 -> WAV Extractor.
+"""FlowDrop - Local Auto-Mover & Google Flow MP4 -> WAV Extractor.
 
 Pure Python 3 standard library (no pip packages required). Requires `ffmpeg` on PATH
 (or configured via `ffmpeg_path`) only when MP4 -> WAV extraction is enabled.
@@ -410,7 +410,7 @@ def main() -> None:
     processed_copy_keys: set[tuple[str, int, int]] = set()
 
     log(
-        f"Flow Sync started | config={cfg_path.name} | downloads={downloads_dir} | "
+        f"FlowDrop Sync started | config={cfg_path.name} | downloads={downloads_dir} | "
         f"mode={config.get('mode', 'move')} | watch={args.watch} | dry_run={args.dry_run}",
         write_file=not args.dry_run,
     )

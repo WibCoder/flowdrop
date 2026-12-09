@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Package extension/ into dist/flow-batch-downloader-v<version>.zip for GitHub Releases."""
+"""Package extension/ into dist/flowdrop-v<version>.zip for GitHub Releases."""
 
 import json
 import os
@@ -15,7 +15,7 @@ def main() -> None:
     manifest = json.loads((EXT_DIR / "manifest.json").read_text(encoding="utf-8"))
     version = manifest.get("version", "0.0.0")
     DIST_DIR.mkdir(parents=True, exist_ok=True)
-    out_zip = DIST_DIR / f"flow-batch-downloader-v{version}.zip"
+    out_zip = DIST_DIR / f"flowdrop-v{version}.zip"
 
     with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         for path in sorted(EXT_DIR.rglob("*")):

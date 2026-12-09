@@ -93,7 +93,7 @@ async function syncCustomContentScripts() {
       ]);
     }
   } catch (err) {
-    console.warn('[FlowBatchDL] syncCustomContentScripts error:', err);
+    console.warn('[FlowDrop] syncCustomContentScripts error:', err);
   }
 }
 

@@ -218,7 +218,7 @@
       return autoProj ? `${state.settings.googleFlowSubfolder}/${autoProj}` : state.settings.googleFlowSubfolder;
     }
 
-    return customProj ? `${customProj}/Downloads` : 'FlowDownloads';
+    return customProj ? `${customProj}/Downloads` : 'FlowDrop';
   }
 
   async function saveSettings(partial) {
@@ -1049,13 +1049,13 @@
 
       <div class="pill" id="pill">
         <span class="dot" id="pillDot"></span>
-        <span id="pillText">Flow 下载助手</span>
+        <span id="pillText">FlowDrop</span>
       </div>
 
       <div class="panel hidden" id="panel">
         <div class="header">
           <div class="header-left">
-            <span class="title">Flow 下载助手</span>
+            <span class="title">FlowDrop</span>
             <span class="badge" id="siteBadge">识别中</span>
           </div>
           <div class="row">
@@ -1209,8 +1209,8 @@
 
     dom.pillDot.classList.toggle('running', state.running);
     dom.pillText.textContent = state.running
-      ? `下载中... (${state.items.filter((i) => i.status === 'done').length}/${state.items.length})`
-      : `Flow 下载助手 · ${state.items.length} 项`;
+      ? `FlowDrop · 下载中 (${state.items.filter((i) => i.status === 'done').length}/${state.items.length})`
+      : `FlowDrop · ${state.items.length} 项`;
 
     const badgeText =
       state.site === 'flow-music' ? 'Flow Music' :

@@ -1,4 +1,4 @@
-# Flow Batch Downloader
+# FlowDrop
 
 [![Manifest V3](https://img.shields.io/badge/Chrome%20%2F%20Edge-Manifest%20V3-2563eb.svg)](#安装方式)
 [![License: MIT](https://img.shields.io/badge/License-MIT-22c55e.svg)](LICENSE)
@@ -31,7 +31,7 @@
 ## 目录结构
 
 ```text
-flow-batch-downloader/
+flowdrop/
 ├── extension/              # Chrome / Edge 直接加载此目录
 │   ├── manifest.json       # Manifest V3 配置
 │   ├── background.js       # 下载路由、自动命名、自定义域名持久化
@@ -69,7 +69,7 @@ flow-batch-downloader/
 1. 在你已登录 Google 账号的 Chrome / Edge 中打开：
    - Flow Music 会话/曲库/单曲页（如 `https://www.flowmusic.app/session/...`）
    - Google Flow 项目/编辑页（如 `https://flow.google.com/project/...`）
-2. 页面右下角会自动出现 **「Flow 下载助手」** 悬浮按钮，点击展开面板：
+2. 页面右下角会自动出现 **「FlowDrop」** 悬浮按钮，点击展开面板：
    - 可选填写 **项目文件夹**（方便将同一项目的 BGM 和 SFX 归到同一个目录）。
    - 选择导出格式/画质（Flow Music 默认 `WAV 无损`；Google Flow 默认 `720p 原始尺寸 (免点数)`）。
    - Google Flow 条目较多时，可先点 **「滚动扫全页」** 触发懒加载后再勾选下载。
@@ -99,7 +99,7 @@ Chrome 扩展受浏览器沙箱限制，只能写到 `Downloads` 目录。若希
 python scripts/pack_release.py
 ```
 
-执行后会在 `dist/` 目录生成 `flow-batch-downloader-v<version>.zip`，可直接上传到 GitHub Releases。
+执行后会在 `dist/` 目录生成 `flowdrop-v<version>.zip`，可直接上传到 GitHub Releases。
 
 ---
 
