@@ -1,0 +1,55 @@
+{
+  "manifest_version": 3,
+  "name": "Flow Batch Downloader",
+  "version": "1.0.0",
+  "description": "一键批量下载 Google Flow Music (WAV/MP3) 与 Google Flow (720p/1080p MP4)，自动归类分目录，支持 SPA 切页与新域名一键适配。",
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "permissions": [
+    "downloads",
+    "storage",
+    "activeTab",
+    "scripting",
+    "tabs"
+  ],
+  "host_permissions": [
+    "https://www.flowmusic.app/*",
+    "https://flowmusic.app/*",
+    "https://flowmusic.google/*",
+    "https://flow.google.com/*",
+    "https://labs.google/fx/tools/flow*"
+  ],
+  "optional_host_permissions": [
+    "https://*/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Flow Batch Downloader",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://www.flowmusic.app/*",
+        "https://flowmusic.app/*",
+        "https://flowmusic.google/*",
+        "https://flow.google.com/*",
+        "https://labs.google/fx/tools/flow*"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ]
+}

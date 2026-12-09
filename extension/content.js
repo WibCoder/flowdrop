@@ -1,0 +1,1415 @@
+(() => {
+  'use strict';
+
+  if (window.__FLOW_BATCH_DL_LOADED__) {
+    // Re-injected manually from popup: make sure panel is visible and rescanned
+    window.dispatchEvent(new CustomEvent('__fbd_show_panel__'));
+    return;
+  }
+  window.__FLOW_BATCH_DL_LOADED__ = true;
+
+  const STORAGE_HISTORY_KEY = 'fbd_downloaded_ids_v1';
+  const STORAGE_PROJECT_MAP_KEY = 'fbd_project_bindings_v1';
+  const STORAGE_LAST_PROJECT_KEY = 'fbd_last_project_v1';
+
+  const state = {
+    site: 'unknown', // 'flow-music' | 'google-flow' | 'generic'
+    open: false,
+    items: [], // { id, key, title, subtitle, songId?, el?, status, error?, checked }
+    running: false,
+    stopRequested: false,
+    filterText: '',
+    projectFolder: '', // custom project folder bound to current page/session/project
+    lastProjectFolder: '',
+    projectBindings: {}, // pageKey -> projectFolder
+    settings: {
+      useSubfolder: true,
+      flowMusicSubfolder: 'FlowMusic',
+      googleFlowSubfolder: 'GoogleFlow',
+      flowMusicFormat: 'wav',
+      googleFlowQuality: '720p',
+      delayMs: 1800
+    },
+    downloadedKeys: new Set(),
+    lastUrl: location.href,
+    logText: '就绪：点击「扫描」或直接勾选后一键下载',
+    pendingDownloadWaiter: null
+  };
+
+  let uidCounter = 1;
+  const elUidMap = new WeakMap();
+  function getElUid(el) {
+    if (!el) return 0;
+    let id = elUidMap.get(el);
+    if (!id) {
+      id = uidCounter++;
+      elUidMap.set(el, id);
+    }
+    return id;
+  }
+
+  function sleep(ms) {
+    return new Promise((r) => setTimeout(r, ms));
+  }
+
+  function sanitizeFilename(name, fallback = 'item') {
+    const cleaned = String(name || '')
+      .replace(/[<>:"/\\|?*\x00-\x1f]/g, '_')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .replace(/^\.+|\.+$/g, '');
+    return (cleaned || fallback).slice(0, 100);
+  }
+
+  function isVisible(el) {
+    if (!el || !el.isConnected) return false;
+    const style = window.getComputedStyle(el);
+    if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') {
+      return false;
+    }
+    const rect = el.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0;
+  }
+
+  function dispatchPointerHover(el) {
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    const x = rect.left + Math.max(4, rect.width / 2);
+    const y = rect.top + Math.max(4, rect.height / 2);
+    const base = { bubbles: true, cancelable: true, view: window, clientX: x, clientY: y };
+    try { el.dispatchEvent(new PointerEvent('pointerenter', { ...base, bubbles: false, pointerType: 'mouse' })); } catch (_) {}
+    try { el.dispatchEvent(new PointerEvent('pointerover', { ...base, pointerType: 'mouse' })); } catch (_) {}
+    try { el.dispatchEvent(new MouseEvent('mouseenter', { ...base, bubbles: false })); } catch (_) {}
+    try { el.dispatchEvent(new MouseEvent('mouseover', base)); } catch (_) {}
+    try { el.dispatchEvent(new MouseEvent('mousemove', base)); } catch (_) {}
+    try { el.dispatchEvent(new PointerEvent('pointermove', { ...base, pointerType: 'mouse' })); } catch (_) {}
+  }
+
+  function dispatchRealClick(el) {
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    const x = rect.left + Math.max(2, rect.width / 2);
+    const y = rect.top + Math.max(2, rect.height / 2);
+    const base = { bubbles: true, cancelable: true, view: window, clientX: x, clientY: y, button: 0, buttons: 1 };
+    try { el.dispatchEvent(new PointerEvent('pointerover', { ...base, pointerType: 'mouse' })); } catch (_) {}
+    try { el.dispatchEvent(new MouseEvent('mouseover', base)); } catch (_) {}
+    try { el.dispatchEvent(new PointerEvent('pointerdown', { ...base, pointerType: 'mouse' })); } catch (_) {}
+    try { el.dispatchEvent(new MouseEvent('mousedown', base)); } catch (_) {}
+    try { el.focus && el.focus({ preventScroll: true }); } catch (_) {}
+    try { el.dispatchEvent(new PointerEvent('pointerup', { ...base, buttons: 0, pointerType: 'mouse' })); } catch (_) {}
+    try { el.dispatchEvent(new MouseEvent('mouseup', { ...base, buttons: 0 })); } catch (_) {}
+    try { el.click(); } catch (_) {
+      try { el.dispatchEvent(new MouseEvent('click', { ...base, buttons: 0 })); } catch (_) {}
+    }
+  }
+
+  function pressKey(target, key) {
+    const el = target || document.activeElement || document.body;
+    const opts = { key, code: key, bubbles: true, cancelable: true };
+    el.dispatchEvent(new KeyboardEvent('keydown', opts));
+    el.dispatchEvent(new KeyboardEvent('keyup', opts));
+  }
+
+  async function waitFor(fn, timeoutMs = 4000, intervalMs = 120) {
+    const start = Date.now();
+    while (Date.now() - start < timeoutMs) {
+      const res = fn();
+      if (res) return res;
+      await sleep(intervalMs);
+    }
+    return null;
+  }
+
+  // ---- Persistence ----
+  async function loadPersisted() {
+    try {
+      const res = await chrome.runtime.sendMessage({ type: 'GET_SETTINGS' });
+      if (res && res.ok && res.settings) {
+        state.settings = Object.assign({}, state.settings, res.settings);
+      }
+    } catch (_) {}
+    try {
+      const data = await chrome.storage.local.get([
+        STORAGE_HISTORY_KEY,
+        STORAGE_PROJECT_MAP_KEY,
+        STORAGE_LAST_PROJECT_KEY
+      ]);
+      const arr = data[STORAGE_HISTORY_KEY];
+      if (Array.isArray(arr)) {
+        state.downloadedKeys = new Set(arr);
+      }
+      if (data[STORAGE_PROJECT_MAP_KEY] && typeof data[STORAGE_PROJECT_MAP_KEY] === 'object') {
+        state.projectBindings = data[STORAGE_PROJECT_MAP_KEY];
+      }
+      if (typeof data[STORAGE_LAST_PROJECT_KEY] === 'string') {
+        state.lastProjectFolder = data[STORAGE_LAST_PROJECT_KEY];
+      }
+    } catch (_) {}
+  }
+
+  function getPageBindingKey() {
+    const p = location.pathname;
+    const fmSession = p.match(/\/session\/([0-9a-f-]+)/i);
+    if (fmSession) return `fm:session:${fmSession[1]}`;
+    const fmSong = p.match(/\/song\/([0-9a-f-]+)/i);
+    if (fmSong) return `fm:song:${fmSong[1]}`;
+    const gfProj = p.match(/\/project\/([0-9a-f-]+)/i);
+    if (gfProj) return `gf:project:${gfProj[1]}`;
+    return `url:${location.origin}${p}`;
+  }
+
+  function syncProjectFolderForCurrentPage() {
+    const key = getPageBindingKey();
+    state.projectFolder = state.projectBindings[key] || '';
+  }
+
+  async function setProjectFolderForCurrentPage(val) {
+    const cleaned = String(val || '').trim();
+    state.projectFolder = cleaned;
+    const key = getPageBindingKey();
+    if (cleaned) {
+      state.projectBindings[key] = cleaned;
+      state.lastProjectFolder = cleaned;
+    } else {
+      delete state.projectBindings[key];
+    }
+    try {
+      await chrome.storage.local.set({
+        [STORAGE_PROJECT_MAP_KEY]: state.projectBindings,
+        [STORAGE_LAST_PROJECT_KEY]: state.lastProjectFolder
+      });
+    } catch (_) {}
+  }
+
+  function getFlowMusicSessionName() {
+    const banner = document.querySelector('main header, main [role="banner"]');
+    if (banner) {
+      for (const child of Array.from(banner.children)) {
+        if (child.tagName === 'BUTTON' || child.querySelector('button')) continue;
+        const txt = (child.textContent || '').trim();
+        if (txt && txt.length <= 80) return sanitizeFilename(txt, '');
+      }
+    }
+    const h = document.querySelector('main h1, main h2');
+    if (h && h.textContent.trim()) {
+      const txt = h.textContent.trim();
+      if (!/^welcome to the studio$/i.test(txt)) return sanitizeFilename(txt, '');
+    }
+    const fmSession = location.pathname.match(/\/session\/([0-9a-f-]{8})/i);
+    if (fmSession) return `session_${fmSession[1]}`;
+    if (/\/library\/my-songs/i.test(location.pathname)) return 'my-songs';
+    return '';
+  }
+
+  function resolveTargetSubfolder(siteOverride) {
+    if (!state.settings.useSubfolder) return '';
+    const site = siteOverride || state.site;
+    const customProj = sanitizeFilename(state.projectFolder, '');
+
+    if (site === 'flow-music') {
+      if (customProj) return `${customProj}/${state.settings.flowMusicSubfolder}`;
+      const autoName = getFlowMusicSessionName();
+      return autoName ? `${state.settings.flowMusicSubfolder}/${autoName}` : state.settings.flowMusicSubfolder;
+    }
+
+    if (site === 'google-flow') {
+      if (customProj) return `${customProj}/${state.settings.googleFlowSubfolder}`;
+      const autoProj = getGoogleFlowProjectName();
+      return autoProj ? `${state.settings.googleFlowSubfolder}/${autoProj}` : state.settings.googleFlowSubfolder;
+    }
+
+    return customProj ? `${customProj}/Downloads` : 'FlowDownloads';
+  }
+
+  async function saveSettings(partial) {
+    state.settings = Object.assign({}, state.settings, partial);
+    try {
+      await chrome.runtime.sendMessage({ type: 'SAVE_SETTINGS', settings: state.settings });
+    } catch (_) {}
+  }
+
+  async function markDownloaded(key) {
+    state.downloadedKeys.add(key);
+    try {
+      const arr = Array.from(state.downloadedKeys).slice(-1000);
+      await chrome.storage.local.set({ [STORAGE_HISTORY_KEY]: arr });
+    } catch (_) {}
+  }
+
+  // ---- Site Detection (Feature-first, resilient to URL changes) ----
+  function detectSite() {
+    const host = location.hostname.toLowerCase();
+    const title = (document.title || '').toLowerCase();
+
+    // 1. Flow Music strong DOM / host signals
+    if (
+      host.includes('flowmusic') ||
+      document.querySelector('a[href*="/song/"]') ||
+      document.querySelector('button[aria-label^="More options for "]') ||
+      title.includes('flow music')
+    ) {
+      return 'flow-music';
+    }
+
+    // 2. Google Flow strong DOM / host signals
+    if (
+      host === 'flow.google.com' ||
+      (host === 'labs.google' && location.pathname.includes('/flow')) ||
+      title.includes('google flow') ||
+      document.querySelector('button[aria-label="更多项目选项"], button[aria-label="More project options"]')
+    ) {
+      return 'google-flow';
+    }
+
+    return 'generic';
+  }
+
+  function getGoogleFlowProjectName() {
+    const input = document.querySelector('input[aria-label="可编辑文本"], input[aria-label*="Project name" i], input[aria-label*="Editable" i]');
+    if (input && input.value && input.value.trim()) {
+      return sanitizeFilename(input.value.trim(), 'GoogleFlow');
+    }
+    const t = (document.title || '').replace(/^Google Flow\s*[-–—]\s*/i, '').trim();
+    if (t && t.toLowerCase() !== 'google flow') return sanitizeFilename(t, 'GoogleFlow');
+    return '';
+  }
+
+  // ---- Scanners ----
+  function scanFlowMusic() {
+    const found = [];
+    const seenIds = new Set();
+
+    // Pattern A: links to /song/<uuid>
+    const links = Array.from(document.querySelectorAll('a[href*="/song/"]'));
+    for (const a of links) {
+      const href = a.getAttribute('href') || '';
+      const m = href.match(/\/song\/([0-9a-f-]{16,64})/i);
+      if (!m) continue;
+      const songId = m[1];
+      if (seenIds.has(songId)) continue;
+      seenIds.add(songId);
+
+      const rawTitle = (a.textContent || a.getAttribute('aria-label') || '').trim();
+      const title = rawTitle || `song_${songId.slice(0, 8)}`;
+
+      // Find nearest card container & more-options button
+      let card = a.closest('button[aria-label^="Open details for "], [role="listitem"], article, li') || a.parentElement?.parentElement;
+      let moreBtn = null;
+      if (card) {
+        moreBtn = card.querySelector('button[aria-label^="More options"], button[aria-label*="更多选项"]');
+      }
+      if (!moreBtn && rawTitle) {
+        moreBtn = Array.from(document.querySelectorAll('button[aria-label^="More options for "]'))
+          .find((b) => (b.getAttribute('aria-label') || '').includes(rawTitle)) || null;
+      }
+
+      const key = `fm:${songId}:${state.settings.flowMusicFormat}`;
+      found.push({
+        id: songId,
+        key,
+        songId,
+        title,
+        subtitle: `ID: ${songId.slice(0, 8)}`,
+        el: card || a,
+        moreBtn,
+        status: state.downloadedKeys.has(key) ? 'done' : 'idle',
+        checked: !state.downloadedKeys.has(key)
+      });
+    }
+
+    // Pattern B: Single song page (/song/<uuid>) when no list link matched
+    const pathMatch = location.pathname.match(/\/song\/([0-9a-f-]{16,64})/i);
+    if (pathMatch && !seenIds.has(pathMatch[1])) {
+      const songId = pathMatch[1];
+      const h1 = document.querySelector('main h1, main h2');
+      const title = (h1 && h1.textContent.trim()) ||
+        (document.title || '').replace(/\s+by\s+.*$/i, '').trim() ||
+        `song_${songId.slice(0, 8)}`;
+      const moreBtn = document.querySelector('main button[aria-label^="More options"], main button[aria-label*="更多选项"]');
+      const key = `fm:${songId}:${state.settings.flowMusicFormat}`;
+      found.push({
+        id: songId,
+        key,
+        songId,
+        title,
+        subtitle: `当前单曲 · ${songId.slice(0, 8)}`,
+        el: document.querySelector('main') || document.body,
+        moreBtn,
+        status: state.downloadedKeys.has(key) ? 'done' : 'idle',
+        checked: !state.downloadedKeys.has(key)
+      });
+    }
+
+    return found;
+  }
+
+  function scanGoogleFlow() {
+    const found = [];
+    const main = document.querySelector('main') || document.body;
+    const groups = Array.from(main.querySelectorAll('[role="group"]'));
+    const labelCounts = new Map();
+
+    // First pass: collect valid media groups
+    const mediaGroups = [];
+    for (const g of groups) {
+      // Skip nested groups if an ancestor group is already a media card
+      if (g.parentElement && g.parentElement.closest('[role="group"]')) continue;
+      const aria = (g.getAttribute('aria-label') || '').trim();
+      const hasMedia = Boolean(
+        g.querySelector('img, video, [aria-label*="视频"], [aria-label*="缩略图"], [aria-label*="图片"], [aria-label*="video" i], [aria-label*="thumbnail" i], [aria-label*="image" i]')
+      );
+      if (!hasMedia) continue;
+      const rect = g.getBoundingClientRect();
+      // Skip tiny icon groups
+      if (rect.width > 0 && rect.width < 80 && rect.height < 80) continue;
+
+      mediaGroups.push({ g, aria: aria || `Clip_${mediaGroups.length + 1}` });
+    }
+
+    // Count occurrences of same title (e.g. x2 takes)
+    const totals = new Map();
+    for (const { aria } of mediaGroups) {
+      totals.set(aria, (totals.get(aria) || 0) + 1);
+    }
+
+    const projectId = (location.pathname.match(/\/project\/([0-9a-f-]+)/i) || [])[1] || 'proj';
+
+    for (const { g, aria } of mediaGroups) {
+      const idx = (labelCounts.get(aria) || 0) + 1;
+      labelCounts.set(aria, idx);
+      const total = totals.get(aria) || 1;
+      const displayTitle = total > 1 ? `${aria} (#${idx})` : aria;
+      const uid = getElUid(g);
+      const key = `gf:${projectId}:${aria}#${idx}:${state.settings.googleFlowQuality}`;
+
+      found.push({
+        id: `gf_${uid}`,
+        key,
+        title: displayTitle,
+        rawTitle: aria,
+        takeIndex: idx,
+        subtitle: `Google Flow · ${state.settings.googleFlowQuality}`,
+        el: g,
+        status: state.downloadedKeys.has(key) ? 'done' : 'idle',
+        checked: !state.downloadedKeys.has(key)
+      });
+    }
+
+    // Edit view fallback (/project/.../edit/...)
+    if (found.length === 0 && /\/edit\//i.test(location.pathname)) {
+      const dlBtn = Array.from(main.querySelectorAll('button')).find((b) =>
+        /下载|Download/i.test((b.getAttribute('aria-label') || '') + ' ' + (b.textContent || ''))
+      );
+      if (dlBtn) {
+        const clipId = (location.pathname.match(/\/edit\/([0-9a-f-]+)/i) || [])[1] || 'clip';
+        const key = `gf:${projectId}:edit:${clipId}`;
+        found.push({
+          id: `gf_edit_${clipId}`,
+          key,
+          title: document.title || `Clip_${clipId.slice(0, 8)}`,
+          rawTitle: document.title || clipId,
+          subtitle: '当前编辑页条目',
+          el: main,
+          directBtn: dlBtn,
+          status: state.downloadedKeys.has(key) ? 'done' : 'idle',
+          checked: !state.downloadedKeys.has(key)
+        });
+      }
+    }
+
+    return found;
+  }
+
+  function scanGeneric() {
+    const found = [];
+    const main = document.querySelector('main') || document.body;
+    const btns = Array.from(main.querySelectorAll('button, a')).filter((el) => {
+      if (el.closest('#flow-batch-dl-root')) return false;
+      const label = ((el.getAttribute('aria-label') || '') + ' ' + (el.textContent || '')).trim();
+      return /^(下载|Download|More options|更多选项)/i.test(label) || /More options for /i.test(label);
+    });
+
+    btns.forEach((btn, i) => {
+      const label = ((btn.getAttribute('aria-label') || '') + ' ' + (btn.textContent || '')).trim();
+      const uid = getElUid(btn);
+      const key = `gen:${location.hostname}:${i}:${label.slice(0, 40)}`;
+      found.push({
+        id: `gen_${uid}`,
+        key,
+        title: label || `下载项 #${i + 1}`,
+        subtitle: '通用按钮识别',
+        el: btn,
+        status: state.downloadedKeys.has(key) ? 'done' : 'idle',
+        checked: !state.downloadedKeys.has(key)
+      });
+    });
+
+    return found;
+  }
+
+  function rescan(preserveSelection = true) {
+    const prevChecked = new Map(state.items.map((it) => [it.key, it.checked]));
+    const prevStatus = new Map(state.items.map((it) => [it.key, { status: it.status, error: it.error }]));
+
+    state.site = detectSite();
+    syncProjectFolderForCurrentPage();
+    let scanned = [];
+    if (state.site === 'flow-music') scanned = scanFlowMusic();
+    else if (state.site === 'google-flow') scanned = scanGoogleFlow();
+    else scanned = scanGeneric();
+
+    if (preserveSelection && prevChecked.size > 0) {
+      for (const it of scanned) {
+        if (prevChecked.has(it.key)) it.checked = prevChecked.get(it.key);
+        const st = prevStatus.get(it.key);
+        if (st && st.status && st.status !== 'idle') {
+          it.status = st.status;
+          it.error = st.error;
+        }
+      }
+    }
+
+    state.items = scanned;
+    if (!state.running) {
+      const siteLabel = state.site === 'flow-music' ? 'Flow Music' : state.site === 'google-flow' ? 'Google Flow' : '通用模式';
+      state.logText = `已识别 [${siteLabel}]：共 ${scanned.length} 项`;
+    }
+    render();
+  }
+
+  // ---- Auto-scroll helper for virtualized / lazy-loaded grids ----
+  async function autoScrollAndScan() {
+    if (state.running) return;
+    setLog('正在滚动页面以加载全部条目...');
+
+    // Find best scrollable container
+    const candidates = [
+      document.querySelector('main [style*="overflow"]'),
+      ...Array.from(document.querySelectorAll('main div')).filter((d) => {
+        const s = getComputedStyle(d);
+        return (s.overflowY === 'auto' || s.overflowY === 'scroll') && d.scrollHeight > d.clientHeight + 100;
+      }),
+      document.scrollingElement || document.documentElement
+    ].filter(Boolean);
+
+    const scroller = candidates[0] || document.documentElement;
+    const origTop = scroller.scrollTop;
+    const maxH = scroller.scrollHeight;
+    const step = Math.max(300, Math.floor((scroller.clientHeight || window.innerHeight) * 0.75));
+
+    for (let y = 0; y <= maxH + step; y += step) {
+      scroller.scrollTop = y;
+      await sleep(320);
+      if (y > scroller.scrollHeight) break;
+    }
+    scroller.scrollTop = origTop;
+    await sleep(250);
+    rescan(true);
+    setLog(`滚动扫描完成：共发现 ${state.items.length} 项`);
+  }
+
+  // ---- Download Wait Helper for UI-triggered blob downloads ----
+  function waitForBackgroundDownload(timeoutStartMs = 15000, timeoutFinishMs = 45000) {
+    let resolveStart, resolveFinish;
+    const startedPromise = new Promise((r) => (resolveStart = r));
+    const finishedPromise = new Promise((r) => (resolveFinish = r));
+
+    const waiter = {
+      started: false,
+      finished: false,
+      onStart(info) {
+        if (!this.started) {
+          this.started = true;
+          resolveStart(info);
+        }
+      },
+      onFinish(info) {
+        if (!this.started) {
+          this.started = true;
+          resolveStart(info);
+        }
+        if (!this.finished) {
+          this.finished = true;
+          resolveFinish(info);
+        }
+      }
+    };
+    state.pendingDownloadWaiter = waiter;
+
+    const startTimeout = setTimeout(() => {
+      if (!waiter.started) resolveStart({ timeout: true });
+    }, timeoutStartMs);
+
+    const finishTimeout = setTimeout(() => {
+      if (!waiter.finished) resolveFinish({ timeout: true });
+    }, timeoutFinishMs);
+
+    return {
+      async awaitResult() {
+        const startRes = await startedPromise;
+        clearTimeout(startTimeout);
+        if (startRes && startRes.timeout) {
+          clearTimeout(finishTimeout);
+          if (state.pendingDownloadWaiter === waiter) state.pendingDownloadWaiter = null;
+          return { ok: false, error: '未检测到下载开始（可能按钮未触发或页面改版）' };
+        }
+        const finRes = await finishedPromise;
+        clearTimeout(finishTimeout);
+        if (state.pendingDownloadWaiter === waiter) state.pendingDownloadWaiter = null;
+        if (finRes && finRes.timeout) {
+          return { ok: true, filename: startRes.filename, note: '已开始下载（大文件后台继续）' };
+        }
+        if (finRes && finRes.state === 'complete') {
+          return { ok: true, filename: finRes.filename };
+        }
+        return { ok: false, error: (finRes && finRes.error) || '下载中断' };
+      }
+    };
+  }
+
+  // ---- Flow Music Download Engine (3-layer fallback) ----
+  async function downloadFlowMusicItem(item) {
+    const fmt = (state.settings.flowMusicFormat || 'wav').toLowerCase();
+    const shortId = (item.songId || '').slice(0, 8);
+    const cleanFile = `${sanitizeFilename(item.title, 'track')}${shortId ? '_' + shortId : ''}.${fmt}`;
+    const apiUrl = `${location.origin}/__api/download/audio/${item.songId}?format=${fmt}`;
+    const targetSubfolder = resolveTargetSubfolder('flow-music');
+
+    // Layer 1: Direct chrome.downloads via background (cookies included, zero RAM bloat)
+    if (item.songId) {
+      setLog(`下载中 (直连): ${item.title} [${fmt.toUpperCase()}]`);
+      const res = await chrome.runtime.sendMessage({
+        type: 'DOWNLOAD_DIRECT',
+        url: apiUrl,
+        filename: cleanFile,
+        useSubfolder: state.settings.useSubfolder,
+        subfolder: targetSubfolder
+      });
+      if (res && res.ok) return { ok: true, filename: res.filename };
+    }
+
+    // Layer 2: Same-origin fetch inside page context -> blob -> <a download>
+    if (item.songId) {
+      try {
+        setLog(`切换页内流下载: ${item.title}`);
+        const resp = await fetch(apiUrl, { credentials: 'include' });
+        if (resp.ok) {
+          const blob = await resp.blob();
+          const blobUrl = URL.createObjectURL(blob);
+          await chrome.runtime.sendMessage({
+            type: 'SET_PENDING_ROUTE',
+            site: 'flow-music',
+            origin: location.origin,
+            useSubfolder: state.settings.useSubfolder,
+            subfolder: targetSubfolder,
+            expectedTitle: item.title,
+            preferredExt: fmt,
+            ttlMs: 30000
+          });
+          const waiter = waitForBackgroundDownload(12000, 40000);
+          const a = document.createElement('a');
+          a.href = blobUrl;
+          a.download = cleanFile;
+          a.style.display = 'none';
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+          const waitRes = await waiter.awaitResult();
+          setTimeout(() => URL.revokeObjectURL(blobUrl), 10000);
+          if (waitRes.ok) return waitRes;
+        }
+      } catch (_) {}
+    }
+
+    // Layer 3: UI Menu automation fallback (resilient if API path changes!)
+    setLog(`切换页面菜单自动点击: ${item.title}`);
+    let moreBtn = item.moreBtn && item.moreBtn.isConnected ? item.moreBtn : null;
+    if (!moreBtn && item.el && item.el.isConnected) {
+      item.el.scrollIntoView({ behavior: 'instant', block: 'center' });
+      await sleep(250);
+      dispatchPointerHover(item.el);
+      await sleep(250);
+      moreBtn = item.el.querySelector('button[aria-label^="More options"], button[aria-label*="更多选项"]');
+    }
+    if (!moreBtn) {
+      return { ok: false, error: '找不到该曲目的 More options 菜单按钮' };
+    }
+
+    moreBtn.scrollIntoView({ behavior: 'instant', block: 'center' });
+    await sleep(200);
+    dispatchRealClick(moreBtn);
+
+    const dlItem = await waitFor(() => {
+      return Array.from(document.querySelectorAll('[role="menuitem"]'))
+        .find((m) => isVisible(m) && /^(Download|下载)$/i.test((m.textContent || '').trim()));
+    }, 3500);
+
+    if (!dlItem) {
+      pressKey(document.body, 'Escape');
+      return { ok: false, error: '未找到 Download 菜单项' };
+    }
+
+    dispatchPointerHover(dlItem);
+    await sleep(250);
+    dispatchRealClick(dlItem);
+    await sleep(200);
+
+    const fmtRegex = fmt === 'mp3' ? /^MP3$/i : /^WAV$/i;
+    let fmtItem = await waitFor(() => {
+      return Array.from(document.querySelectorAll('[role="menuitem"]'))
+        .find((m) => isVisible(m) && fmtRegex.test((m.textContent || '').trim()));
+    }, 2500);
+
+    if (!fmtItem) {
+      pressKey(dlItem, 'ArrowRight');
+      fmtItem = await waitFor(() => {
+        return Array.from(document.querySelectorAll('[role="menuitem"]'))
+          .find((m) => isVisible(m) && fmtRegex.test((m.textContent || '').trim()));
+      }, 2000);
+    }
+
+    if (!fmtItem) {
+      pressKey(document.body, 'Escape');
+      return { ok: false, error: `未找到 ${fmt.toUpperCase()} 格式子菜单` };
+    }
+
+    await chrome.runtime.sendMessage({
+      type: 'SET_PENDING_ROUTE',
+      site: 'flow-music',
+      origin: location.origin,
+      useSubfolder: state.settings.useSubfolder,
+      subfolder: targetSubfolder,
+      expectedTitle: item.title,
+      preferredExt: fmt,
+      ttlMs: 35000
+    });
+
+    const waiter = waitForBackgroundDownload(25000, 60000);
+    dispatchRealClick(fmtItem);
+    const result = await waiter.awaitResult();
+    pressKey(document.body, 'Escape');
+    return result;
+  }
+
+  // ---- Google Flow Download Engine ----
+  function pickGoogleFlowQualityMenuItem(quality) {
+    const items = Array.from(document.querySelectorAll('[role="menuitem"]')).filter(isVisible);
+    if (!items.length) return null;
+
+    if (quality === 'gif') {
+      return items.find((m) => /270p|GIF/i.test(m.textContent || '')) || null;
+    }
+    if (quality === '1080p') {
+      return items.find((m) => /1080p/i.test(m.textContent || '') && !/4K|点数|credit/i.test(m.textContent || '')) || null;
+    }
+    // Default: 720p original size (strictly avoid 4K / credit-consuming upscale!)
+    return (
+      items.find((m) => /720p/i.test(m.textContent || '') && !/4K|点数|credit/i.test(m.textContent || '')) ||
+      items.find((m) => /原始尺寸|Original/i.test(m.textContent || '') && !/4K|点数|credit/i.test(m.textContent || '')) ||
+      null
+    );
+  }
+
+  async function downloadGoogleFlowItem(item) {
+    const quality = state.settings.googleFlowQuality || '720p';
+    const sub = resolveTargetSubfolder('google-flow');
+
+    // Clean any open menu first
+    pressKey(document.body, 'Escape');
+    await sleep(150);
+
+    setLog(`准备触发下载: ${item.title}`);
+
+    let moreBtn = null;
+    if (item.directBtn && item.directBtn.isConnected) {
+      // Single clip edit page direct download button
+      item.directBtn.scrollIntoView({ behavior: 'instant', block: 'center' });
+      await sleep(200);
+      dispatchRealClick(item.directBtn);
+    } else {
+      const card = item.el;
+      if (!card || !card.isConnected) {
+        return { ok: false, error: '卡片已脱离页面，请先点击「扫描」刷新列表' };
+      }
+
+      card.scrollIntoView({ behavior: 'instant', block: 'center' });
+      await sleep(280);
+
+      // Hover card & inner thumbnail to reveal hover toolbar
+      dispatchPointerHover(card);
+      const innerTarget = card.querySelector('img, video, [aria-label*="缩略图"], [aria-label*="视频"], [aria-label*="thumbnail" i]') || card.firstElementChild;
+      if (innerTarget) dispatchPointerHover(innerTarget);
+      await sleep(380);
+
+      moreBtn = await waitFor(() => {
+        const btns = Array.from(card.querySelectorAll('button'));
+        return (
+          btns.find((b) => /更多选项|More options/i.test((b.getAttribute('aria-label') || '') + ' ' + (b.textContent || ''))) ||
+          btns.find((b) => b.getAttribute('aria-haspopup') === 'menu')
+        );
+      }, 2500, 120);
+
+      if (!moreBtn) {
+        // Retry hover once more
+        dispatchPointerHover(card);
+        await sleep(400);
+        const btns = Array.from(card.querySelectorAll('button'));
+        moreBtn = btns.find((b) => /更多选项|More options/i.test((b.getAttribute('aria-label') || '') + ' ' + (b.textContent || '')));
+      }
+
+      if (!moreBtn) {
+        return { ok: false, error: '悬停后未找到「更多选项」按钮（请确保卡片已生成完成）' };
+      }
+
+      dispatchRealClick(moreBtn);
+
+      // Wait for primary menu -> "下载" / "Download"
+      const dlMenuItem = await waitFor(() => {
+        return Array.from(document.querySelectorAll('[role="menuitem"]'))
+          .find((m) => isVisible(m) && /^(下载|Download)$/i.test((m.textContent || '').trim()));
+      }, 3500, 100);
+
+      if (!dlMenuItem) {
+        pressKey(document.body, 'Escape');
+        return { ok: false, error: '菜单中未找到「下载 / Download」项' };
+      }
+
+      // Hover & click "下载" to open resolution submenu (or trigger immediate download for images)
+      await chrome.runtime.sendMessage({
+        type: 'SET_PENDING_ROUTE',
+        site: 'google-flow',
+        origin: location.origin,
+        useSubfolder: state.settings.useSubfolder,
+        subfolder: sub,
+        expectedTitle: item.rawTitle || item.title,
+        preferredExt: quality === 'gif' ? 'gif' : 'mp4',
+        ttlMs: 35000
+      });
+
+      const earlyWaiter = waitForBackgroundDownload(18000, 45000);
+      dispatchPointerHover(dlMenuItem);
+      await sleep(250);
+
+      let qualityItem = pickGoogleFlowQualityMenuItem(quality);
+      if (!qualityItem) {
+        dispatchRealClick(dlMenuItem);
+        qualityItem = await waitFor(() => pickGoogleFlowQualityMenuItem(quality), 2500, 100);
+      }
+
+      if (qualityItem) {
+        setLog(`正在导出 (${qualityItem.textContent.trim()}): ${item.title}`);
+        dispatchRealClick(qualityItem);
+        const res = await earlyWaiter.awaitResult();
+        pressKey(document.body, 'Escape');
+        return res;
+      } else {
+        // Might have directly started download (e.g. static image with no submenu)
+        const res = await earlyWaiter.awaitResult();
+        pressKey(document.body, 'Escape');
+        return res;
+      }
+    }
+
+    // Edit page submenu path
+    await chrome.runtime.sendMessage({
+      type: 'SET_PENDING_ROUTE',
+      site: 'google-flow',
+      origin: location.origin,
+      useSubfolder: state.settings.useSubfolder,
+      subfolder: sub,
+      expectedTitle: item.rawTitle || item.title,
+      preferredExt: quality === 'gif' ? 'gif' : 'mp4',
+      ttlMs: 35000
+    });
+    const waiter = waitForBackgroundDownload(18000, 45000);
+    const qualityItem = await waitFor(() => pickGoogleFlowQualityMenuItem(quality), 2500, 100);
+    if (qualityItem) dispatchRealClick(qualityItem);
+    const res = await waiter.awaitResult();
+    pressKey(document.body, 'Escape');
+    return res;
+  }
+
+  // ---- Generic Fallback Download ----
+  async function downloadGenericItem(item) {
+    if (!item.el || !item.el.isConnected) return { ok: false, error: '元素已失效' };
+    await chrome.runtime.sendMessage({
+      type: 'SET_PENDING_ROUTE',
+      site: 'generic',
+      origin: location.origin,
+      useSubfolder: state.settings.useSubfolder,
+      subfolder: resolveTargetSubfolder('generic'),
+      expectedTitle: item.title,
+      ttlMs: 25000
+    });
+    const waiter = waitForBackgroundDownload(10000, 30000);
+    item.el.scrollIntoView({ behavior: 'instant', block: 'center' });
+    await sleep(200);
+    dispatchRealClick(item.el);
+    return waiter.awaitResult();
+  }
+
+  async function downloadSingleItem(item) {
+    item.status = 'downloading';
+    item.error = '';
+    render();
+
+    let res;
+    try {
+      if (state.site === 'flow-music') res = await downloadFlowMusicItem(item);
+      else if (state.site === 'google-flow') res = await downloadGoogleFlowItem(item);
+      else res = await downloadGenericItem(item);
+    } catch (err) {
+      res = { ok: false, error: String(err && err.message ? err.message : err) };
+    }
+
+    if (res && res.ok) {
+      item.status = 'done';
+      item.checked = false;
+      item.error = '';
+      await markDownloaded(item.key);
+      setLog(`已完成 ✓ ${item.title}`);
+    } else {
+      item.status = 'error';
+      item.error = (res && res.error) || '下载失败';
+      setLog(`失败 ✕ ${item.title}：${item.error}`);
+    }
+    render();
+    return res;
+  }
+
+  async function runBatchQueue(targetItems) {
+    if (state.running) return;
+    const queue = targetItems || getFilteredItems().filter((it) => it.checked);
+    if (!queue.length) {
+      setLog('请先勾选至少 1 个条目');
+      return;
+    }
+
+    state.running = true;
+    state.stopRequested = false;
+    let okCount = 0;
+    let failCount = 0;
+    render();
+
+    for (let i = 0; i < queue.length; i++) {
+      if (state.stopRequested) {
+        setLog(`已手动停止（已完成 ${okCount}，失败 ${failCount}）`);
+        break;
+      }
+      const item = queue[i];
+      setLog(`[${i + 1}/${queue.length}] 开始下载：${item.title}`);
+      const res = await downloadSingleItem(item);
+      if (res && res.ok) okCount++;
+      else failCount++;
+
+      if (i < queue.length - 1 && !state.stopRequested) {
+        await sleep(Math.max(500, Number(state.settings.delayMs) || 1800));
+      }
+    }
+
+    state.running = false;
+    if (!state.stopRequested) {
+      setLog(`批量任务完成：成功 ${okCount}，失败 ${failCount}`);
+    }
+    state.stopRequested = false;
+    render();
+  }
+
+  function getFilteredItems() {
+    const q = state.filterText.trim().toLowerCase();
+    if (!q) return state.items;
+    return state.items.filter((it) =>
+      it.title.toLowerCase().includes(q) || (it.subtitle || '').toLowerCase().includes(q)
+    );
+  }
+
+  function setLog(text) {
+    state.logText = text;
+    if (dom.logEl) dom.logEl.textContent = text;
+  }
+
+  // ---- Shadow DOM Floating UI ----
+  const dom = {};
+
+  function mountUI() {
+    if (document.getElementById('flow-batch-dl-root')) return;
+    const host = document.createElement('div');
+    host.id = 'flow-batch-dl-root';
+    host.style.cssText = 'position:fixed;bottom:18px;right:18px;z-index:2147483646;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"PingFang SC","Microsoft YaHei",sans-serif;';
+    const shadow = host.attachShadow({ mode: 'open' });
+
+    shadow.innerHTML = `
+      <style>
+        * { box-sizing: border-box; }
+        .pill {
+          display: flex; align-items: center; gap: 8px;
+          background: linear-gradient(135deg, #1e293b 0%, #0f172a 100%);
+          color: #f8fafc; border: 1px solid rgba(148,163,184,0.35);
+          border-radius: 999px; padding: 9px 14px; cursor: pointer;
+          box-shadow: 0 10px 28px rgba(0,0,0,0.4);
+          font-size: 13px; font-weight: 600; user-select: none;
+          transition: transform 0.15s ease, border-color 0.15s ease;
+        }
+        .pill:hover { transform: translateY(-1px); border-color: #38bdf8; }
+        .dot { width: 8px; height: 8px; border-radius: 50%; background: #38bdf8; flex-shrink: 0; }
+        .dot.running { background: #22c55e; box-shadow: 0 0 8px #22c55e; }
+
+        .panel {
+          width: 376px; max-height: 78vh;
+          display: flex; flex-direction: column;
+          background: rgba(15, 23, 42, 0.96);
+          backdrop-filter: blur(12px);
+          color: #e2e8f0; border: 1px solid rgba(148,163,184,0.28);
+          border-radius: 14px; overflow: hidden;
+          box-shadow: 0 18px 48px rgba(0,0,0,0.55);
+          font-size: 12.5px;
+        }
+        .hidden { display: none !important; }
+
+        .header {
+          display: flex; align-items: center; justify-content: space-between;
+          padding: 11px 13px; background: rgba(30,41,59,0.85);
+          border-bottom: 1px solid rgba(148,163,184,0.18);
+        }
+        .header-left { display: flex; align-items: center; gap: 8px; }
+        .title { font-weight: 700; font-size: 13.5px; color: #fff; }
+        .badge {
+          font-size: 11px; padding: 2px 7px; border-radius: 999px;
+          background: rgba(56,189,248,0.16); color: #7dd3fc; border: 1px solid rgba(56,189,248,0.3);
+        }
+        .icon-btn {
+          background: transparent; color: #94a3b8; border: 1px solid rgba(148,163,184,0.22);
+          border-radius: 6px; padding: 3px 8px; cursor: pointer; font-size: 12px;
+        }
+        .icon-btn:hover { color: #fff; border-color: #38bdf8; }
+
+        .controls {
+          padding: 9px 13px; display: flex; flex-direction: column; gap: 8px;
+          border-bottom: 1px solid rgba(148,163,184,0.14);
+        }
+        .row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+        select, input[type="text"] {
+          background: #1e293b; color: #f1f5f9; border: 1px solid rgba(148,163,184,0.28);
+          border-radius: 6px; padding: 4px 8px; font-size: 12px; outline: none;
+        }
+        select:focus, input[type="text"]:focus { border-color: #38bdf8; }
+        .search { flex: 1; min-width: 120px; }
+        label.chk { display: inline-flex; align-items: center; gap: 4px; cursor: pointer; color: #cbd5e1; font-size: 11.5px; }
+
+        .btn {
+          border: none; border-radius: 7px; padding: 6px 10px; font-size: 12px; font-weight: 600;
+          cursor: pointer; transition: opacity 0.15s ease;
+        }
+        .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+        .btn-primary { background: linear-gradient(135deg, #2563eb, #06b6d4); color: #fff; flex: 1; }
+        .btn-danger { background: #dc2626; color: #fff; }
+        .btn-ghost { background: rgba(148,163,184,0.14); color: #e2e8f0; }
+        .btn-ghost:hover:not(:disabled) { background: rgba(148,163,184,0.24); }
+
+        .list {
+          flex: 1; overflow-y: auto; padding: 6px 8px;
+          display: flex; flex-direction: column; gap: 4px;
+          max-height: 44vh; min-height: 110px;
+        }
+        .empty { text-align: center; color: #94a3b8; padding: 24px 12px; line-height: 1.6; }
+        .item {
+          display: flex; align-items: center; gap: 8px;
+          padding: 7px 8px; border-radius: 8px;
+          background: rgba(30,41,59,0.55); border: 1px solid transparent;
+        }
+        .item:hover { background: rgba(30,41,59,0.9); border-color: rgba(148,163,184,0.22); }
+        .item input[type="checkbox"] { accent-color: #38bdf8; cursor: pointer; width: 15px; height: 15px; flex-shrink: 0; }
+        .item-info { flex: 1; min-width: 0; }
+        .item-title { color: #f8fafc; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+        .item-sub { font-size: 11px; color: #94a3b8; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+        .item-err { font-size: 11px; color: #f87171; margin-top: 2px; }
+        .st { font-size: 11px; padding: 2px 6px; border-radius: 5px; flex-shrink: 0; }
+        .st-idle { color: #94a3b8; }
+        .st-downloading { background: rgba(56,189,248,0.18); color: #38bdf8; }
+        .st-done { background: rgba(34,197,94,0.18); color: #4ade80; }
+        .st-error { background: rgba(248,113,113,0.18); color: #f87171; }
+        .mini-dl {
+          background: rgba(148,163,184,0.16); color: #e2e8f0; border: none;
+          border-radius: 5px; padding: 3px 7px; cursor: pointer; font-size: 11px; flex-shrink: 0;
+        }
+        .mini-dl:hover:not(:disabled) { background: #2563eb; color: #fff; }
+
+        .path-preview {
+          font-size: 11px; color: #7dd3fc; background: rgba(15,23,42,0.6);
+          padding: 4px 8px; border-radius: 6px; border: 1px solid rgba(56,189,248,0.18);
+          white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+          font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+        }
+        .footer {
+          padding: 8px 13px; background: rgba(15,23,42,0.98);
+          border-top: 1px solid rgba(148,163,184,0.16);
+          font-size: 11.5px; color: #94a3b8; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+        }
+      </style>
+
+      <div class="pill" id="pill">
+        <span class="dot" id="pillDot"></span>
+        <span id="pillText">Flow 下载助手</span>
+      </div>
+
+      <div class="panel hidden" id="panel">
+        <div class="header">
+          <div class="header-left">
+            <span class="title">Flow 下载助手</span>
+            <span class="badge" id="siteBadge">识别中</span>
+          </div>
+          <div class="row">
+            <button class="icon-btn" id="btnScan" title="重新扫描当前页">扫描</button>
+            <button class="icon-btn" id="btnClose" title="收起面板">—</button>
+          </div>
+        </div>
+
+        <div class="controls">
+          <div class="row">
+            <select id="selFormat" title="导出格式/画质"></select>
+            <select id="selDelay" title="每条间隔（防止限流或内存爆掉）">
+              <option value="1200">间隔 1.2s</option>
+              <option value="1800">间隔 1.8s</option>
+              <option value="2800">间隔 2.8s</option>
+              <option value="4000">间隔 4.0s</option>
+            </select>
+            <label class="chk" title="自动归类到 Downloads/FlowMusic 或 GoogleFlow 子目录">
+              <input type="checkbox" id="chkSubfolder" /> 分目录归类
+            </label>
+          </div>
+
+          <div class="row">
+            <input type="text" class="search" id="txtProject" placeholder="项目文件夹（如 MyProject；留空=自动识别）" />
+            <button class="btn btn-ghost hidden" id="btnUseLastProj" title="一键复用上次填的项目名"></button>
+          </div>
+          <div class="path-preview" id="pathPreview">保存位置：Downloads/</div>
+
+          <div class="row">
+            <input type="text" class="search" id="txtFilter" placeholder="按名称筛选（如 bgm / sfx）..." />
+            <button class="btn btn-ghost" id="btnScrollScan" title="自动滚动加载懒加载卡片">滚动扫全页</button>
+          </div>
+
+          <div class="row">
+            <button class="btn btn-ghost" id="btnAll">全选</button>
+            <button class="btn btn-ghost" id="btnUndone">仅未下</button>
+            <button class="btn btn-ghost" id="btnNone">清空</button>
+            <button class="btn btn-primary" id="btnStart">一键下载 (0)</button>
+            <button class="btn btn-danger hidden" id="btnStop">停止</button>
+          </div>
+        </div>
+
+        <div class="list" id="list"></div>
+        <div class="footer" id="log">就绪</div>
+      </div>
+    `;
+
+    document.documentElement.appendChild(host);
+
+    dom.pill = shadow.getElementById('pill');
+    dom.pillDot = shadow.getElementById('pillDot');
+    dom.pillText = shadow.getElementById('pillText');
+    dom.panel = shadow.getElementById('panel');
+    dom.siteBadge = shadow.getElementById('siteBadge');
+    dom.btnScan = shadow.getElementById('btnScan');
+    dom.btnClose = shadow.getElementById('btnClose');
+    dom.selFormat = shadow.getElementById('selFormat');
+    dom.selDelay = shadow.getElementById('selDelay');
+    dom.chkSubfolder = shadow.getElementById('chkSubfolder');
+    dom.txtProject = shadow.getElementById('txtProject');
+    dom.btnUseLastProj = shadow.getElementById('btnUseLastProj');
+    dom.pathPreview = shadow.getElementById('pathPreview');
+    dom.txtFilter = shadow.getElementById('txtFilter');
+    dom.btnScrollScan = shadow.getElementById('btnScrollScan');
+    dom.btnAll = shadow.getElementById('btnAll');
+    dom.btnUndone = shadow.getElementById('btnUndone');
+    dom.btnNone = shadow.getElementById('btnNone');
+    dom.btnStart = shadow.getElementById('btnStart');
+    dom.btnStop = shadow.getElementById('btnStop');
+    dom.list = shadow.getElementById('list');
+    dom.logEl = shadow.getElementById('log');
+
+    dom.pill.addEventListener('click', () => {
+      state.open = true;
+      rescan(true);
+    });
+    dom.btnClose.addEventListener('click', () => {
+      state.open = false;
+      render();
+    });
+    dom.btnScan.addEventListener('click', () => rescan(true));
+    dom.btnScrollScan.addEventListener('click', () => autoScrollAndScan());
+
+    dom.selFormat.addEventListener('change', async () => {
+      if (state.site === 'flow-music') {
+        await saveSettings({ flowMusicFormat: dom.selFormat.value });
+      } else if (state.site === 'google-flow') {
+        await saveSettings({ googleFlowQuality: dom.selFormat.value });
+      }
+      rescan(true);
+    });
+
+    dom.selDelay.addEventListener('change', () => {
+      saveSettings({ delayMs: Number(dom.selDelay.value) || 1800 });
+    });
+
+    dom.chkSubfolder.addEventListener('change', () => {
+      saveSettings({ useSubfolder: dom.chkSubfolder.checked });
+      render();
+    });
+
+    dom.txtProject.addEventListener('input', () => {
+      setProjectFolderForCurrentPage(dom.txtProject.value);
+      updatePathPreview();
+    });
+
+    dom.btnUseLastProj.addEventListener('click', () => {
+      if (!state.lastProjectFolder) return;
+      dom.txtProject.value = state.lastProjectFolder;
+      setProjectFolderForCurrentPage(state.lastProjectFolder);
+      render();
+    });
+
+    dom.txtFilter.addEventListener('input', () => {
+      state.filterText = dom.txtFilter.value;
+      render();
+    });
+
+    dom.btnAll.addEventListener('click', () => {
+      getFilteredItems().forEach((it) => (it.checked = true));
+      render();
+    });
+    dom.btnUndone.addEventListener('click', () => {
+      getFilteredItems().forEach((it) => (it.checked = it.status !== 'done'));
+      render();
+    });
+    dom.btnNone.addEventListener('click', () => {
+      getFilteredItems().forEach((it) => (it.checked = false));
+      render();
+    });
+
+    dom.btnStart.addEventListener('click', () => runBatchQueue());
+    dom.btnStop.addEventListener('click', () => {
+      state.stopRequested = true;
+      setLog('正在当前条结束后停止...');
+    });
+  }
+
+  function updatePathPreview() {
+    if (!dom.pathPreview) return;
+    const sub = resolveTargetSubfolder();
+    dom.pathPreview.textContent = sub ? `保存到: Downloads/${sub}/` : '保存到: Downloads/（不建子目录）';
+    dom.pathPreview.title = dom.pathPreview.textContent;
+  }
+
+  function render() {
+    if (!dom.panel) return;
+
+    dom.pill.classList.toggle('hidden', state.open);
+    dom.panel.classList.toggle('hidden', !state.open);
+
+    dom.pillDot.classList.toggle('running', state.running);
+    dom.pillText.textContent = state.running
+      ? `下载中... (${state.items.filter((i) => i.status === 'done').length}/${state.items.length})`
+      : `Flow 下载助手 · ${state.items.length} 项`;
+
+    const badgeText =
+      state.site === 'flow-music' ? 'Flow Music' :
+      state.site === 'google-flow' ? 'Google Flow' : '通用模式';
+    dom.siteBadge.textContent = badgeText;
+
+    // Populate format/quality select only when site changes
+    if (dom.selFormat.dataset.site !== state.site) {
+      dom.selFormat.dataset.site = state.site;
+      dom.selFormat.innerHTML = '';
+      if (state.site === 'flow-music') {
+        dom.selFormat.innerHTML = `
+          <option value="wav">WAV 无损</option>
+          <option value="mp3">MP3</option>
+        `;
+        dom.selFormat.value = state.settings.flowMusicFormat || 'wav';
+        dom.selFormat.classList.remove('hidden');
+      } else if (state.site === 'google-flow') {
+        dom.selFormat.innerHTML = `
+          <option value="720p">720p 原始尺寸 (免点数)</option>
+          <option value="1080p">1080p 高清</option>
+          <option value="gif">270p GIF</option>
+        `;
+        dom.selFormat.value = state.settings.googleFlowQuality || '720p';
+        dom.selFormat.classList.remove('hidden');
+      } else {
+        dom.selFormat.classList.add('hidden');
+      }
+    }
+
+    dom.selDelay.value = String(state.settings.delayMs || 1800);
+    dom.chkSubfolder.checked = state.settings.useSubfolder !== false;
+
+    if (document.activeElement !== dom.txtProject && dom.txtProject.value !== state.projectFolder) {
+      dom.txtProject.value = state.projectFolder;
+    }
+    const showLastBtn = Boolean(state.lastProjectFolder && state.lastProjectFolder !== state.projectFolder);
+    dom.btnUseLastProj.classList.toggle('hidden', !showLastBtn);
+    if (showLastBtn) {
+      dom.btnUseLastProj.textContent = `用「${state.lastProjectFolder.slice(0, 10)}」`;
+    }
+    updatePathPreview();
+
+    const filtered = getFilteredItems();
+    const selectedCount = filtered.filter((it) => it.checked).length;
+
+    dom.btnStart.textContent = `一键下载 (${selectedCount})`;
+    dom.btnStart.disabled = state.running || selectedCount === 0;
+    dom.btnStart.classList.toggle('hidden', state.running);
+    dom.btnStop.classList.toggle('hidden', !state.running);
+    dom.btnScrollScan.disabled = state.running;
+    dom.btnScan.disabled = state.running;
+
+    dom.list.innerHTML = '';
+    if (filtered.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'empty';
+      empty.textContent = state.items.length
+        ? '没有匹配筛选条件的条目'
+        : '暂未扫描到可下载条目。\n请等待页面加载完成，或点击右上角「扫描」/「滚动扫全页」。';
+      dom.list.appendChild(empty);
+    } else {
+      for (const item of filtered) {
+        const row = document.createElement('div');
+        row.className = 'item';
+
+        const chk = document.createElement('input');
+        chk.type = 'checkbox';
+        chk.checked = !!item.checked;
+        chk.disabled = state.running;
+        chk.addEventListener('change', () => {
+          item.checked = chk.checked;
+          render();
+        });
+
+        const info = document.createElement('div');
+        info.className = 'item-info';
+
+        const t = document.createElement('div');
+        t.className = 'item-title';
+        t.title = item.title;
+        t.textContent = item.title;
+        info.appendChild(t);
+
+        const s = document.createElement('div');
+        s.className = 'item-sub';
+        s.textContent = item.subtitle || '';
+        info.appendChild(s);
+
+        if (item.error) {
+          const e = document.createElement('div');
+          e.className = 'item-err';
+          e.textContent = item.error;
+          info.appendChild(e);
+        }
+
+        const st = document.createElement('span');
+        st.className = `st st-${item.status}`;
+        st.textContent =
+          item.status === 'done' ? '✓ 已下' :
+          item.status === 'downloading' ? '下载中' :
+          item.status === 'error' ? '失败' : '';
+
+        const miniBtn = document.createElement('button');
+        miniBtn.className = 'mini-dl';
+        miniBtn.textContent = '⬇';
+        miniBtn.title = '单独下载这一条';
+        miniBtn.disabled = state.running;
+        miniBtn.addEventListener('click', () => runBatchQueue([item]));
+
+        row.appendChild(chk);
+        row.appendChild(info);
+        if (st.textContent) row.appendChild(st);
+        row.appendChild(miniBtn);
+        dom.list.appendChild(row);
+      }
+    }
+
+    dom.logEl.textContent = state.logText;
+  }
+
+  // ---- SPA Route Watcher (handles URL/path/project switches automatically) ----
+  function watchUrlChanges() {
+    const onRouteChange = () => {
+      if (location.href !== state.lastUrl) {
+        state.lastUrl = location.href;
+        // Wait briefly for SPA DOM to render new session/project
+        setTimeout(() => {
+          if (!state.running) rescan(false);
+        }, 900);
+      }
+    };
+
+    const origPush = history.pushState;
+    const origReplace = history.replaceState;
+    history.pushState = function (...args) {
+      const r = origPush.apply(this, args);
+      onRouteChange();
+      return r;
+    };
+    history.replaceState = function (...args) {
+      const r = origReplace.apply(this, args);
+      onRouteChange();
+      return r;
+    };
+    window.addEventListener('popstate', onRouteChange);
+    window.addEventListener('hashchange', onRouteChange);
+    setInterval(onRouteChange, 1200);
+  }
+
+  // ---- Message Listeners ----
+  chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+    if (!msg || !msg.type) return;
+
+    if (msg.type === 'TOGGLE_PANEL') {
+      state.open = !state.open;
+      if (state.open) rescan(true);
+      else render();
+      sendResponse({ ok: true, open: state.open });
+      return;
+    }
+
+    if (msg.type === 'GET_PAGE_STATUS') {
+      rescan(true);
+      sendResponse({
+        ok: true,
+        site: state.site,
+        count: state.items.length,
+        running: state.running,
+        url: location.href
+      });
+      return;
+    }
+
+    if (msg.type === 'DOWNLOAD_STARTED') {
+      if (state.pendingDownloadWaiter) state.pendingDownloadWaiter.onStart(msg);
+      return;
+    }
+
+    if (msg.type === 'DOWNLOAD_FINISHED') {
+      if (state.pendingDownloadWaiter) state.pendingDownloadWaiter.onFinish(msg);
+      return;
+    }
+  });
+
+  window.addEventListener('__fbd_show_panel__', () => {
+    state.open = true;
+    rescan(true);
+  });
+
+  // ---- Boot ----
+  (async () => {
+    await loadPersisted();
+    mountUI();
+    watchUrlChanges();
+    // Delay initial scan slightly so SPA hydrated content is present
+    setTimeout(() => rescan(false), 1000);
+    setTimeout(() => {
+      if (state.items.length === 0 && !state.running) rescan(false);
+    }, 3000);
+  })();
+})();
