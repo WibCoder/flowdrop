@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.1.1] - 2026-12-10
+
+### Fixed
+- Fixed Google Flow menu automation failing with `菜单中未找到「下载 / Download」项`:
+  - Prevented Radix/Angular dropdown trigger double-toggle (`pointerdown` + `click` closing the menu immediately) by introducing `openMenuFromButton()` staged trigger (`click` -> `pointerdown` -> `Enter`/`Space`).
+  - Matched menu items via `innerText` / `aria-label` / cleaned text so Material Symbols ligature text inside `[role="menuitem"]` no longer breaks `下载 / Download` matching.
+  - Added clear diagnostic error details when a menu fails to open or lacks a matching item.
+
 ## [1.1.0] - 2026-12-09
 
 ### Changed

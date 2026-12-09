@@ -77,12 +77,13 @@
     const x = rect.left + Math.max(4, rect.width / 2);
     const y = rect.top + Math.max(4, rect.height / 2);
     const base = { bubbles: true, cancelable: true, view: window, clientX: x, clientY: y };
-    try { el.dispatchEvent(new PointerEvent('pointerenter', { ...base, bubbles: false, pointerType: 'mouse' })); } catch (_) {}
-    try { el.dispatchEvent(new PointerEvent('pointerover', { ...base, pointerType: 'mouse' })); } catch (_) {}
+    const pBase = { ...base, pointerId: 1, pointerType: 'mouse', isPrimary: true };
+    try { el.dispatchEvent(new PointerEvent('pointerenter', { ...pBase, bubbles: false })); } catch (_) {}
+    try { el.dispatchEvent(new PointerEvent('pointerover', pBase)); } catch (_) {}
     try { el.dispatchEvent(new MouseEvent('mouseenter', { ...base, bubbles: false })); } catch (_) {}
     try { el.dispatchEvent(new MouseEvent('mouseover', base)); } catch (_) {}
     try { el.dispatchEvent(new MouseEvent('mousemove', base)); } catch (_) {}
-    try { el.dispatchEvent(new PointerEvent('pointermove', { ...base, pointerType: 'mouse' })); } catch (_) {}
+    try { el.dispatchEvent(new PointerEvent('pointermove', pBase)); } catch (_) {}
   }
 
   function dispatchRealClick(el) {
@@ -91,15 +92,106 @@
     const x = rect.left + Math.max(2, rect.width / 2);
     const y = rect.top + Math.max(2, rect.height / 2);
     const base = { bubbles: true, cancelable: true, view: window, clientX: x, clientY: y, button: 0, buttons: 1 };
-    try { el.dispatchEvent(new PointerEvent('pointerover', { ...base, pointerType: 'mouse' })); } catch (_) {}
+    const pBase = { ...base, pointerId: 1, pointerType: 'mouse', isPrimary: true };
+    try { el.dispatchEvent(new PointerEvent('pointerover', pBase)); } catch (_) {}
     try { el.dispatchEvent(new MouseEvent('mouseover', base)); } catch (_) {}
-    try { el.dispatchEvent(new PointerEvent('pointerdown', { ...base, pointerType: 'mouse' })); } catch (_) {}
+    try { el.dispatchEvent(new PointerEvent('pointerdown', pBase)); } catch (_) {}
     try { el.dispatchEvent(new MouseEvent('mousedown', base)); } catch (_) {}
     try { el.focus && el.focus({ preventScroll: true }); } catch (_) {}
-    try { el.dispatchEvent(new PointerEvent('pointerup', { ...base, buttons: 0, pointerType: 'mouse' })); } catch (_) {}
+    try { el.dispatchEvent(new PointerEvent('pointerup', { ...pBase, buttons: 0 })); } catch (_) {}
     try { el.dispatchEvent(new MouseEvent('mouseup', { ...base, buttons: 0 })); } catch (_) {}
     try { el.click(); } catch (_) {
       try { el.dispatchEvent(new MouseEvent('click', { ...base, buttons: 0 })); } catch (_) {}
+    }
+  }
+
+  function getVisibleMenuItems() {
+    const raw = document.querySelectorAll('[role="menuitem"], [role="menuitemradio"], [role="menuitemcheckbox"], [role="menu"] button, [role="menu"] [role="option"]');
+    const seen = new Set();
+    const out = [];
+    for (const el of raw) {
+      if (el.closest('#flow-batch-dl-root')) continue;
+      if (seen.has(el)) continue;
+      if (!isVisible(el)) continue;
+      seen.add(el);
+      out.push(el);
+    }
+    return out;
+  }
+
+  function getMenuItemLabel(el) {
+    if (!el) return '';
+    const inner = (el.innerText || '').replace(/\s+/g, ' ').trim();
+    const aria = (el.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
+    const text = (el.textContent || '').replace(/\s+/g, ' ').trim();
+    return inner || aria || text;
+  }
+
+  function matchesDownloadMenuItem(el) {
+    const inner = (el.innerText || '').replace(/\s+/g, ' ').trim();
+    const aria = (el.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
+    const text = (el.textContent || '').replace(/\s+/g, ' ').trim();
+    if (/^(下载|Download)$/i.test(inner) || /^(下载|Download)$/i.test(aria)) return true;
+    // Handle Material Symbols ligature text inside menuitem (e.g. "download 下载 chevron_right")
+    if (/(下载|Download)/i.test(inner) && inner.length <= 24) return true;
+    if (/(下载|Download)/i.test(text) && text.length <= 40 && !/YouTube|举报|回收站|report|trash/i.test(text)) return true;
+    return false;
+  }
+
+  async function openMenuFromButton(btn) {
+    if (!btn || !btn.isConnected) return [];
+    const rect = btn.getBoundingClientRect();
+    const x = rect.left + Math.max(2, rect.width / 2);
+    const y = rect.top + Math.max(2, rect.height / 2);
+    const pBase = { bubbles: true, cancelable: true, view: window, clientX: x, clientY: y, button: 0, buttons: 1, pointerId: 1, pointerType: 'mouse', isPrimary: true };
+
+    // Strategy 1: Clean single click() (avoids Radix pointerdown + click double-toggle!)
+    try { btn.click(); } catch (_) {}
+    let items = await waitFor(() => {
+      const list = getVisibleMenuItems();
+      return list.length > 0 ? list : null;
+    }, 650, 80);
+    if (items) return items;
+
+    // Strategy 2: Radix-compliant pointerdown only (do NOT follow with .click())
+    try { btn.dispatchEvent(new PointerEvent('pointerdown', pBase)); } catch (_) {}
+    try { btn.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, view: window, clientX: x, clientY: y, button: 0, buttons: 1 })); } catch (_) {}
+    try { btn.dispatchEvent(new PointerEvent('pointerup', { ...pBase, buttons: 0 })); } catch (_) {}
+    try { btn.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true, view: window, clientX: x, clientY: y, button: 0, buttons: 0 })); } catch (_) {}
+    items = await waitFor(() => {
+      const list = getVisibleMenuItems();
+      return list.length > 0 ? list : null;
+    }, 650, 80);
+    if (items) return items;
+
+    // Strategy 3: Keyboard focus + Enter / Space (works reliably across Angular Material & Radix)
+    try { btn.focus({ preventScroll: true }); } catch (_) {}
+    pressKey(btn, 'Enter');
+    items = await waitFor(() => {
+      const list = getVisibleMenuItems();
+      return list.length > 0 ? list : null;
+    }, 600, 80);
+    if (items) return items;
+
+    pressKey(btn, ' ');
+    items = await waitFor(() => {
+      const list = getVisibleMenuItems();
+      return list.length > 0 ? list : null;
+    }, 600, 80);
+    return items || [];
+  }
+
+  async function closeOpenMenus() {
+    if (getVisibleMenuItems().length === 0) return;
+    pressKey(document.activeElement || document.body, 'Escape');
+    await sleep(180);
+    if (getVisibleMenuItems().length > 0) {
+      try {
+        document.body.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, clientX: 2, clientY: 2, button: 0, pointerId: 1, pointerType: 'mouse', isPrimary: true }));
+        document.body.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, clientX: 2, clientY: 2, button: 0 }));
+        document.body.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, clientX: 2, clientY: 2, button: 0 }));
+      } catch (_) {}
+      await sleep(150);
     }
   }
 
@@ -637,39 +729,38 @@
 
     moreBtn.scrollIntoView({ behavior: 'instant', block: 'center' });
     await sleep(200);
-    dispatchRealClick(moreBtn);
+    const menuItems = await openMenuFromButton(moreBtn);
 
-    const dlItem = await waitFor(() => {
-      return Array.from(document.querySelectorAll('[role="menuitem"]'))
-        .find((m) => isVisible(m) && /^(Download|下载)$/i.test((m.textContent || '').trim()));
-    }, 3500);
+    const dlItem = menuItems.find(matchesDownloadMenuItem) || await waitFor(() => {
+      return getVisibleMenuItems().find(matchesDownloadMenuItem);
+    }, 1500);
 
     if (!dlItem) {
-      pressKey(document.body, 'Escape');
-      return { ok: false, error: '未找到 Download 菜单项' };
+      await closeOpenMenus();
+      return { ok: false, error: menuItems.length ? '菜单中未找到 Download 项' : '点击 More options 后菜单未弹出' };
     }
 
     dispatchPointerHover(dlItem);
-    await sleep(250);
-    dispatchRealClick(dlItem);
-    await sleep(200);
+    await sleep(300);
 
-    const fmtRegex = fmt === 'mp3' ? /^MP3$/i : /^WAV$/i;
-    let fmtItem = await waitFor(() => {
-      return Array.from(document.querySelectorAll('[role="menuitem"]'))
-        .find((m) => isVisible(m) && fmtRegex.test((m.textContent || '').trim()));
-    }, 2500);
-
+    const fmtRegex = fmt === 'mp3' ? /\bMP3\b/i : /\bWAV\b/i;
+    let fmtItem = getVisibleMenuItems().find((m) => fmtRegex.test(getMenuItemLabel(m)));
     if (!fmtItem) {
+      try { dlItem.focus({ preventScroll: true }); } catch (_) {}
       pressKey(dlItem, 'ArrowRight');
       fmtItem = await waitFor(() => {
-        return Array.from(document.querySelectorAll('[role="menuitem"]'))
-          .find((m) => isVisible(m) && fmtRegex.test((m.textContent || '').trim()));
-      }, 2000);
+        return getVisibleMenuItems().find((m) => fmtRegex.test(getMenuItemLabel(m)));
+      }, 1200);
+    }
+    if (!fmtItem) {
+      try { dlItem.click(); } catch (_) {}
+      fmtItem = await waitFor(() => {
+        return getVisibleMenuItems().find((m) => fmtRegex.test(getMenuItemLabel(m)));
+      }, 1200);
     }
 
     if (!fmtItem) {
-      pressKey(document.body, 'Escape');
+      await closeOpenMenus();
       return { ok: false, error: `未找到 ${fmt.toUpperCase()} 格式子菜单` };
     }
 
@@ -685,27 +776,27 @@
     });
 
     const waiter = waitForBackgroundDownload(25000, 60000);
-    dispatchRealClick(fmtItem);
+    try { fmtItem.click(); } catch (_) { dispatchRealClick(fmtItem); }
     const result = await waiter.awaitResult();
-    pressKey(document.body, 'Escape');
+    await closeOpenMenus();
     return result;
   }
 
   // ---- Google Flow Download Engine ----
   function pickGoogleFlowQualityMenuItem(quality) {
-    const items = Array.from(document.querySelectorAll('[role="menuitem"]')).filter(isVisible);
+    const items = getVisibleMenuItems();
     if (!items.length) return null;
 
     if (quality === 'gif') {
-      return items.find((m) => /270p|GIF/i.test(m.textContent || '')) || null;
+      return items.find((m) => /270p|GIF/i.test(getMenuItemLabel(m))) || null;
     }
     if (quality === '1080p') {
-      return items.find((m) => /1080p/i.test(m.textContent || '') && !/4K|点数|credit/i.test(m.textContent || '')) || null;
+      return items.find((m) => /1080p/i.test(getMenuItemLabel(m)) && !/4K|点数|credit/i.test(getMenuItemLabel(m))) || null;
     }
     // Default: 720p original size (strictly avoid 4K / credit-consuming upscale!)
     return (
-      items.find((m) => /720p/i.test(m.textContent || '') && !/4K|点数|credit/i.test(m.textContent || '')) ||
-      items.find((m) => /原始尺寸|Original/i.test(m.textContent || '') && !/4K|点数|credit/i.test(m.textContent || '')) ||
+      items.find((m) => /720p/i.test(getMenuItemLabel(m)) && !/4K|点数|credit/i.test(getMenuItemLabel(m))) ||
+      items.find((m) => /原始尺寸|Original/i.test(getMenuItemLabel(m)) && !/4K|点数|credit/i.test(getMenuItemLabel(m))) ||
       null
     );
   }
@@ -715,8 +806,7 @@
     const sub = resolveTargetSubfolder('google-flow');
 
     // Clean any open menu first
-    pressKey(document.body, 'Escape');
-    await sleep(150);
+    await closeOpenMenus();
 
     setLog(`准备触发下载: ${item.title}`);
 
@@ -725,7 +815,7 @@
       // Single clip edit page direct download button
       item.directBtn.scrollIntoView({ behavior: 'instant', block: 'center' });
       await sleep(200);
-      dispatchRealClick(item.directBtn);
+      await openMenuFromButton(item.directBtn);
     } else {
       const card = item.el;
       if (!card || !card.isConnected) {
@@ -744,37 +834,39 @@
       moreBtn = await waitFor(() => {
         const btns = Array.from(card.querySelectorAll('button'));
         return (
-          btns.find((b) => /更多选项|More options/i.test((b.getAttribute('aria-label') || '') + ' ' + (b.textContent || ''))) ||
+          btns.find((b) => /更多选项|More options/i.test((b.getAttribute('aria-label') || '') + ' ' + (b.innerText || b.textContent || ''))) ||
           btns.find((b) => b.getAttribute('aria-haspopup') === 'menu')
         );
       }, 2500, 120);
 
       if (!moreBtn) {
-        // Retry hover once more
         dispatchPointerHover(card);
         await sleep(400);
         const btns = Array.from(card.querySelectorAll('button'));
-        moreBtn = btns.find((b) => /更多选项|More options/i.test((b.getAttribute('aria-label') || '') + ' ' + (b.textContent || '')));
+        moreBtn = btns.find((b) => /更多选项|More options/i.test((b.getAttribute('aria-label') || '') + ' ' + (b.innerText || b.textContent || '')));
       }
 
       if (!moreBtn) {
         return { ok: false, error: '悬停后未找到「更多选项」按钮（请确保卡片已生成完成）' };
       }
 
-      dispatchRealClick(moreBtn);
-
-      // Wait for primary menu -> "下载" / "Download"
-      const dlMenuItem = await waitFor(() => {
-        return Array.from(document.querySelectorAll('[role="menuitem"]'))
-          .find((m) => isVisible(m) && /^(下载|Download)$/i.test((m.textContent || '').trim()));
-      }, 3500, 100);
+      const menuItems = await openMenuFromButton(moreBtn);
+      const dlMenuItem = menuItems.find(matchesDownloadMenuItem) || await waitFor(() => {
+        return getVisibleMenuItems().find(matchesDownloadMenuItem);
+      }, 1500, 100);
 
       if (!dlMenuItem) {
-        pressKey(document.body, 'Escape');
-        return { ok: false, error: '菜单中未找到「下载 / Download」项' };
+        const visibleLabels = getVisibleMenuItems().map(getMenuItemLabel).filter(Boolean).slice(0, 6).join(', ');
+        await closeOpenMenus();
+        return {
+          ok: false,
+          error: visibleLabels
+            ? `菜单中未匹配「下载」（当前可见: ${visibleLabels}）`
+            : '点击「更多选项」后菜单未弹出（请确保页面未处于失焦/遮挡状态）'
+        };
       }
 
-      // Hover & click "下载" to open resolution submenu (or trigger immediate download for images)
+      // Prepare download route before opening submenu / clicking download
       await chrome.runtime.sendMessage({
         type: 'SET_PENDING_ROUTE',
         site: 'google-flow',
@@ -787,25 +879,33 @@
       });
 
       const earlyWaiter = waitForBackgroundDownload(18000, 45000);
-      dispatchPointerHover(dlMenuItem);
-      await sleep(250);
 
-      let qualityItem = pickGoogleFlowQualityMenuItem(quality);
+      // Open resolution submenu via hover -> ArrowRight -> click (never double-toggle)
+      dispatchPointerHover(dlMenuItem);
+      let qualityItem = await waitFor(() => pickGoogleFlowQualityMenuItem(quality), 800, 80);
+
       if (!qualityItem) {
-        dispatchRealClick(dlMenuItem);
-        qualityItem = await waitFor(() => pickGoogleFlowQualityMenuItem(quality), 2500, 100);
+        try { dlMenuItem.focus({ preventScroll: true }); } catch (_) {}
+        pressKey(dlMenuItem, 'ArrowRight');
+        qualityItem = await waitFor(() => pickGoogleFlowQualityMenuItem(quality), 700, 80);
+      }
+
+      if (!qualityItem) {
+        try { dlMenuItem.click(); } catch (_) {}
+        qualityItem = await waitFor(() => pickGoogleFlowQualityMenuItem(quality), 1000, 80);
       }
 
       if (qualityItem) {
-        setLog(`正在导出 (${qualityItem.textContent.trim()}): ${item.title}`);
-        dispatchRealClick(qualityItem);
+        const qLabel = getMenuItemLabel(qualityItem);
+        setLog(`正在导出 (${qLabel}): ${item.title}`);
+        try { qualityItem.click(); } catch (_) { dispatchRealClick(qualityItem); }
         const res = await earlyWaiter.awaitResult();
-        pressKey(document.body, 'Escape');
+        await closeOpenMenus();
         return res;
       } else {
         // Might have directly started download (e.g. static image with no submenu)
         const res = await earlyWaiter.awaitResult();
-        pressKey(document.body, 'Escape');
+        await closeOpenMenus();
         return res;
       }
     }
@@ -823,9 +923,11 @@
     });
     const waiter = waitForBackgroundDownload(18000, 45000);
     const qualityItem = await waitFor(() => pickGoogleFlowQualityMenuItem(quality), 2500, 100);
-    if (qualityItem) dispatchRealClick(qualityItem);
+    if (qualityItem) {
+      try { qualityItem.click(); } catch (_) { dispatchRealClick(qualityItem); }
+    }
     const res = await waiter.awaitResult();
-    pressKey(document.body, 'Escape');
+    await closeOpenMenus();
     return res;
   }
 
