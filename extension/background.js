@@ -16,6 +16,7 @@ const DEFAULT_SETTINGS = {
   googleFlowQuality: '720p',
   googleFlowAudioMode: 'mp4_and_wav', // 'mp4_and_wav' | 'wav_only' | 'mp4_only'
   trimSilence: false,
+  skipDuplicates: true,
   delayMs: 1800
 };
 
@@ -460,6 +461,35 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
   if (msg.type === 'LIST_CUSTOM_ORIGINS') {
     getCustomOrigins().then(origins => sendResponse({ ok: true, origins }));
+    return true;
+  }
+
+  if (msg.type === 'CHECK_DOWNLOAD_EXISTS') {
+    const relTarget = buildFinalPath(msg.useSubfolder ? msg.subfolder : '', msg.filename || '');
+    const normSuffix = '/' + relTarget.replace(/\\/g, '/').toLowerCase();
+    const baseLower = '/' + sanitizeSegment(msg.filename || '', '').toLowerCase();
+    const matchAnyFolder = Boolean(msg.matchAnyFolder);
+
+    chrome.downloads.search({ state: 'complete', exists: true, limit: 1000 }, (items) => {
+      if (chrome.runtime.lastError || !Array.isArray(items)) {
+        sendResponse({ ok: true, exists: false });
+        return;
+      }
+      const hit = items.find((it) => {
+        if (!it || !it.filename || it.exists === false) return false;
+        if (typeof it.fileSize === 'number' && it.fileSize <= 0) return false;
+        const p = '/' + String(it.filename).replace(/\\/g, '/').toLowerCase();
+        if (p.endsWith(normSuffix)) return true;
+        if (matchAnyFolder && baseLower.length > 2 && p.endsWith(baseLower)) return true;
+        return false;
+      });
+      if (hit) {
+        const cleanHit = String(hit.filename).replace(/\\/g, '/').split('/').pop();
+        sendResponse({ ok: true, exists: true, filename: cleanHit, fullPath: hit.filename, fileSize: hit.fileSize || 0 });
+      } else {
+        sendResponse({ ok: true, exists: false });
+      }
+    });
     return true;
   }
 

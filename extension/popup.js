@@ -179,8 +179,8 @@ btnInjectOnce.addEventListener('click', async () => {
 });
 
 btnClearHistory.addEventListener('click', async () => {
-  await chrome.storage.local.remove('fbd_downloaded_ids_v1');
-  setMsg('已清除历史标记，点击面板「扫描」即可重置勾选');
+  await chrome.storage.local.remove(['fbd_downloaded_ids_v1', 'fbd_content_hashes_v1']);
+  setMsg('已清除下载标记与内容去重指纹，点击面板「扫描」即可重置');
 });
 
 init();

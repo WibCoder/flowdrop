@@ -1,5 +1,14 @@
 # Changelog
 
+## [2.1.0] - 2026-12-10
+
+### Added
+- **Two-Layer Duplicate Detection (`☑ 跳过重复`, enabled by default)**:
+  - **Pre-download filename check**: skips Flow Music tracks immediately (zero network traffic) when an identical filename already exists in the chosen local directory or in Chrome's existing `Downloads`.
+  - **Post-fetch SHA-256 content check**: computes native Web Crypto `SHA-256` (prefiltered by exact file size for speed) to detect duplicate content even if the original file was renamed; in `Downloads` mode, verifies the previously saved file still exists on disk before skipping.
+  - Distinct **`⏭ 跳过`** badge, duplicate-source caption, and batch `跳过 N` counter.
+  - Clearing download history in the toolbar popup now also clears the SHA-256 fingerprint cache.
+
 ## [2.0.4] - 2026-12-10
 
 ### Improved

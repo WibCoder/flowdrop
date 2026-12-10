@@ -9,6 +9,7 @@
   window.__FLOW_BATCH_DL_LOADED__ = true;
 
   const STORAGE_HISTORY_KEY = 'fbd_downloaded_ids_v1';
+  const STORAGE_HASHES_KEY = 'fbd_content_hashes_v1';
   const STORAGE_PROJECT_MAP_KEY = 'fbd_project_bindings_v1';
   const STORAGE_LAST_PROJECT_KEY = 'fbd_last_project_v1';
   const IDB_NAME = 'flowdrop_fs_handles_v1';
@@ -38,9 +39,11 @@
       googleFlowQuality: '720p',
       googleFlowAudioMode: 'mp4_and_wav', // 'mp4_and_wav' | 'wav_only' | 'mp4_only'
       trimSilence: false,
+      skipDuplicates: true,
       delayMs: 1800
     },
     downloadedKeys: new Set(),
+    contentHashes: {}, // sha256Hex -> { filename, size, site, savedAt }
     lastUrl: location.href,
     logText: '就绪：点击「扫描」或直接勾选后一键下载',
     pendingDownloadWaiter: null,
@@ -48,7 +51,7 @@
     pendingMainFetches: new Map(),
     activeItem: null,
     contextInvalidated: false,
-    batch: { total: 0, completed: 0, ok: 0, fail: 0 }
+    batch: { total: 0, completed: 0, ok: 0, skipped: 0, fail: 0 }
   };
 
   let uidCounter = 1;
@@ -394,12 +397,16 @@
     try {
       const data = await chrome.storage.local.get([
         STORAGE_HISTORY_KEY,
+        STORAGE_HASHES_KEY,
         STORAGE_PROJECT_MAP_KEY,
         STORAGE_LAST_PROJECT_KEY
       ]);
       const arr = data[STORAGE_HISTORY_KEY];
       if (Array.isArray(arr)) {
         state.downloadedKeys = new Set(arr);
+      }
+      if (data[STORAGE_HASHES_KEY] && typeof data[STORAGE_HASHES_KEY] === 'object') {
+        state.contentHashes = data[STORAGE_HASHES_KEY];
       }
       if (data[STORAGE_PROJECT_MAP_KEY] && typeof data[STORAGE_PROJECT_MAP_KEY] === 'object') {
         state.projectBindings = data[STORAGE_PROJECT_MAP_KEY];
@@ -985,7 +992,35 @@
     }
   }
 
-  async function writeUniqueFileToDir(rootHandle, subPath, filename, data) {
+  async function computeSha256Hex(bytesOrBuffer) {
+    try {
+      if (!crypto || !crypto.subtle) return '';
+      const buf = bytesOrBuffer instanceof Uint8Array
+        ? bytesOrBuffer
+        : new Uint8Array(bytesOrBuffer);
+      const digest = await crypto.subtle.digest('SHA-256', buf);
+      return Array.from(new Uint8Array(digest))
+        .map((b) => b.toString(16).padStart(2, '0'))
+        .join('');
+    } catch (_) {
+      return '';
+    }
+  }
+
+  async function recordContentHash(hash, filename, size, site) {
+    if (!hash) return;
+    state.contentHashes[hash] = { filename, size, site, savedAt: Date.now() };
+    const entries = Object.entries(state.contentHashes);
+    if (entries.length > 1500) {
+      entries.sort((a, b) => (a[1].savedAt || 0) - (b[1].savedAt || 0));
+      state.contentHashes = Object.fromEntries(entries.slice(-1200));
+    }
+    try {
+      await chrome.storage.local.set({ [STORAGE_HASHES_KEY]: state.contentHashes });
+    } catch (_) {}
+  }
+
+  async function resolveSubDir(rootHandle, subPath, create = false) {
     let dir = rootHandle;
     if (subPath) {
       const parts = String(subPath)
@@ -993,9 +1028,102 @@
         .map((p) => sanitizeFilename(p, ''))
         .filter(Boolean);
       for (const seg of parts) {
-        dir = await dir.getDirectoryHandle(seg, { create: true });
+        try {
+          dir = await dir.getDirectoryHandle(seg, { create });
+        } catch (_) {
+          return null;
+        }
       }
     }
+    return dir;
+  }
+
+  async function findExistingFileInDirByName(rootHandle, subPath, candidateNames) {
+    const dir = await resolveSubDir(rootHandle, subPath, false);
+    if (!dir) return null;
+    for (const rawName of candidateNames) {
+      const clean = sanitizeFilename(rawName, '');
+      if (!clean) continue;
+      try {
+        const fh = await dir.getFileHandle(clean, { create: false });
+        const file = await fh.getFile();
+        if (file && file.size > 0) {
+          return { filename: clean, size: file.size };
+        }
+      } catch (_) {}
+    }
+    return null;
+  }
+
+  async function findDuplicateContentInDir(rootHandle, subPath, bytes) {
+    const dir = await resolveSubDir(rootHandle, subPath, false);
+    if (!dir || typeof dir.values !== 'function') return { duplicateOf: null, hash: '' };
+    const targetSize = bytes.byteLength;
+    const sameSizeEntries = [];
+    try {
+      for await (const entry of dir.values()) {
+        if (entry.kind !== 'file') continue;
+        try {
+          const f = await entry.getFile();
+          if (f && f.size === targetSize) {
+            sameSizeEntries.push({ name: entry.name, file: f });
+          }
+        } catch (_) {}
+      }
+    } catch (_) {
+      return { duplicateOf: null, hash: '' };
+    }
+    if (!sameSizeEntries.length) return { duplicateOf: null, hash: '' };
+    const targetHash = await computeSha256Hex(bytes);
+    if (!targetHash) return { duplicateOf: null, hash: '' };
+    for (const cand of sameSizeEntries) {
+      try {
+        const buf = await cand.file.arrayBuffer();
+        const h = await computeSha256Hex(buf);
+        if (h && h === targetHash) {
+          return { duplicateOf: cand.name, hash: targetHash };
+        }
+      } catch (_) {}
+    }
+    return { duplicateOf: null, hash: targetHash };
+  }
+
+  async function checkDownloadsDuplicateByName(filename, subfolder) {
+    try {
+      const res = await chrome.runtime.sendMessage({
+        type: 'CHECK_DOWNLOAD_EXISTS',
+        filename,
+        subfolder,
+        useSubfolder: state.settings.useSubfolder
+      });
+      return res && res.ok && res.exists ? res : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  async function checkDownloadsDuplicateByContent(bytes, site) {
+    const hash = await computeSha256Hex(bytes);
+    if (!hash) return { duplicateOf: null, hash: '' };
+    const rec = state.contentHashes[hash];
+    if (!rec || !rec.filename) return { duplicateOf: null, hash };
+    // Verify the previously saved file STILL exists on disk (if user deleted it, allow re-download!)
+    try {
+      const check = await chrome.runtime.sendMessage({
+        type: 'CHECK_DOWNLOAD_EXISTS',
+        filename: rec.filename,
+        matchAnyFolder: true
+      });
+      if (check && check.ok && check.exists) {
+        return { duplicateOf: check.filename || rec.filename, hash };
+      }
+    } catch (_) {}
+    return { duplicateOf: null, hash };
+  }
+
+  async function writeUniqueFileToDir(rootHandle, subPath, filename, data) {
+    const dir = await resolveSubDir(rootHandle, subPath, true);
+    if (!dir) throw new Error('无法创建目标子目录');
 
     const clean = sanitizeFilename(filename, 'file');
     const dot = clean.lastIndexOf('.');
@@ -1325,6 +1453,23 @@
     const apiUrl = `${location.origin}/__api/download/audio/${item.songId}?format=${fmt}`;
     const targetSubfolder = resolveTargetSubfolder('flow-music');
     const mime = fmt === 'mp3' ? 'audio/mpeg' : 'audio/wav';
+    const skipDup = state.settings.skipDuplicates !== false;
+
+    // Layer 0 (Pre-download filename check): skip immediately without network traffic!
+    if (skipDup && item.songId) {
+      if (state.customDirHandle) {
+        const targetSub = state.settings.useSubfolder ? targetSubfolder : '';
+        const hit = await findExistingFileInDirByName(state.customDirHandle, targetSub, [cleanFile]);
+        if (hit) {
+          return { ok: true, skipped: true, skipReason: `已存在同名文件 ${hit.filename}`, filename: hit.filename };
+        }
+      } else {
+        const hit = await checkDownloadsDuplicateByName(cleanFile, targetSubfolder);
+        if (hit) {
+          return { ok: true, skipped: true, skipReason: `已存在同名文件 ${hit.filename}`, filename: hit.filename };
+        }
+      }
+    }
 
     // Layer 1 (Primary): MAIN-world same-origin streaming fetch (exact cookies + Referer, live MB progress, zero wrong-track bug!)
     if (item.songId && await pingPageHook()) {
@@ -1340,25 +1485,44 @@
       }
 
       if (fetchRes && fetchRes.ok && fetchRes.buffer && fetchRes.buffer.byteLength > 0) {
+        const bytes = new Uint8Array(fetchRes.buffer);
         if (state.customDirHandle) {
+          const targetSub = state.settings.useSubfolder ? targetSubfolder : '';
+          if (skipDup) {
+            setItemProgress(item, 96, '校验重复内容 (SHA-256)...');
+            const dup = await findDuplicateContentInDir(state.customDirHandle, targetSub, bytes);
+            if (dup.duplicateOf) {
+              return { ok: true, skipped: true, skipReason: `内容重复（同 ${dup.duplicateOf}）`, filename: dup.duplicateOf };
+            }
+          }
           setItemProgress(item, 99, `写入 📁 ${state.customDirHandle.name}...`);
-          const savedName = await writeUniqueFileToDir(
-            state.customDirHandle,
-            state.settings.useSubfolder ? targetSubfolder : '',
-            cleanFile,
-            new Uint8Array(fetchRes.buffer)
-          );
+          const savedName = await writeUniqueFileToDir(state.customDirHandle, targetSub, cleanFile, bytes);
+          const hash = await computeSha256Hex(bytes);
+          await recordContentHash(hash, savedName, bytes.byteLength, 'flow-music');
           setItemProgress(item, 100, `100% · 已写入 ${savedName}`);
           return { ok: true, filename: savedName };
         }
 
+        let hash = '';
+        if (skipDup) {
+          setItemProgress(item, 96, '校验重复内容 (SHA-256)...');
+          const dup = await checkDownloadsDuplicateByContent(bytes, 'flow-music');
+          hash = dup.hash;
+          if (dup.duplicateOf) {
+            return { ok: true, skipped: true, skipReason: `内容重复（同 ${dup.duplicateOf}）`, filename: dup.duplicateOf };
+          }
+        }
+
         setItemProgress(item, 99, `保存 ${cleanFile}...`);
         const dlRes = await saveBlobViaDownloads(
-          new Blob([fetchRes.buffer], { type: fetchRes.contentType || mime }),
+          new Blob([bytes], { type: fetchRes.contentType || mime }),
           cleanFile,
           { site: 'flow-music', subfolder: targetSubfolder, expectedTitle: item.title, preferredExt: fmt }
         );
         if (dlRes && dlRes.ok) {
+          const finalBase = String(dlRes.filename || cleanFile).replace(/\\/g, '/').split('/').pop();
+          if (!hash) hash = await computeSha256Hex(bytes);
+          await recordContentHash(hash, finalBase, bytes.byteLength, 'flow-music');
           setItemProgress(item, 100, '100% · 已完成');
           return dlRes;
         }
@@ -1472,6 +1636,8 @@
 
     const wantWav = !isGif && (audioMode === 'mp4_and_wav' || audioMode === 'wav_only');
     const wantMp4 = isGif || audioMode === 'mp4_and_wav' || audioMode === 'mp4_only';
+    const skipDup = state.settings.skipDuplicates !== false;
+    const mediaBytes = new Uint8Array(captured.buffer);
 
     let wavResult = null;
     if (wantWav) {
@@ -1490,25 +1656,46 @@
     if (state.customDirHandle) {
       const targetSub = state.settings.useSubfolder ? sub : '';
       const savedNames = [];
+      const skippedReasons = [];
+
       if (wantMp4) {
-        setItemProgress(item, wantWav ? 84 : 90, `写入 ${mediaFilename}...`);
-        const savedMp4 = await writeUniqueFileToDir(
-          state.customDirHandle,
-          targetSub,
-          mediaFilename,
-          new Uint8Array(captured.buffer)
-        );
-        savedNames.push(savedMp4);
+        let dupMp4 = null;
+        if (skipDup) {
+          setItemProgress(item, 80, '校验 MP4 是否重复...');
+          const dup = await findDuplicateContentInDir(state.customDirHandle, targetSub, mediaBytes);
+          dupMp4 = dup.duplicateOf;
+        }
+        if (dupMp4) {
+          skippedReasons.push(`MP4 重复（同 ${dupMp4}）`);
+        } else {
+          setItemProgress(item, wantWav ? 84 : 90, `写入 ${mediaFilename}...`);
+          const savedMp4 = await writeUniqueFileToDir(state.customDirHandle, targetSub, mediaFilename, mediaBytes);
+          savedNames.push(savedMp4);
+          const h = await computeSha256Hex(mediaBytes);
+          await recordContentHash(h, savedMp4, mediaBytes.byteLength, 'google-flow');
+        }
       }
+
       if (wantWav && wavResult) {
-        setItemProgress(item, 95, `写入 ${wavFilename} (${formatBytes(wavResult.wavBytes.byteLength)})...`);
-        const savedWav = await writeUniqueFileToDir(
-          state.customDirHandle,
-          targetSub,
-          wavFilename,
-          wavResult.wavBytes
-        );
-        savedNames.push(savedWav);
+        let dupWav = null;
+        if (skipDup) {
+          setItemProgress(item, 90, '校验 WAV 是否重复...');
+          const dup = await findDuplicateContentInDir(state.customDirHandle, targetSub, wavResult.wavBytes);
+          dupWav = dup.duplicateOf;
+        }
+        if (dupWav) {
+          skippedReasons.push(`WAV 重复（同 ${dupWav}）`);
+        } else {
+          setItemProgress(item, 95, `写入 ${wavFilename} (${formatBytes(wavResult.wavBytes.byteLength)})...`);
+          const savedWav = await writeUniqueFileToDir(state.customDirHandle, targetSub, wavFilename, wavResult.wavBytes);
+          savedNames.push(savedWav);
+          const h = await computeSha256Hex(wavResult.wavBytes);
+          await recordContentHash(h, savedWav, wavResult.wavBytes.byteLength, 'google-flow');
+        }
+      }
+
+      if (savedNames.length === 0 && skippedReasons.length > 0) {
+        return { ok: true, skipped: true, skipReason: skippedReasons.join('；'), filename: '' };
       }
       setItemProgress(item, 100, `100% · 已写入 📁 ${state.customDirHandle.name}`);
       return { ok: true, filename: savedNames.join(' + ') };
@@ -1516,25 +1703,70 @@
 
     // Path B: Default Chrome Downloads folder
     const savedNames = [];
+    const skippedReasons = [];
+
     if (wantMp4) {
-      setItemProgress(item, wantWav ? 82 : 90, `保存 ${mediaFilename}...`);
-      const mp4Res = await saveBlobViaDownloads(
-        new Blob([captured.buffer], { type: captured.mimeType || 'video/mp4' }),
-        mediaFilename,
-        { site: 'google-flow', subfolder: sub, expectedTitle: item.rawTitle || item.title, preferredExt: defaultExt }
-      );
-      if (!mp4Res.ok) return mp4Res;
-      savedNames.push(mp4Res.filename || mediaFilename);
+      let dupMp4 = null;
+      let mp4Hash = '';
+      if (skipDup) {
+        setItemProgress(item, 78, '校验 MP4 是否重复...');
+        const dup = await checkDownloadsDuplicateByContent(mediaBytes, 'google-flow');
+        mp4Hash = dup.hash;
+        dupMp4 = dup.duplicateOf;
+        if (!dupMp4) {
+          const byName = await checkDownloadsDuplicateByName(mediaFilename, sub);
+          if (byName && byName.fileSize === mediaBytes.byteLength) dupMp4 = byName.filename;
+        }
+      }
+      if (dupMp4) {
+        skippedReasons.push(`MP4 重复（同 ${dupMp4}）`);
+      } else {
+        setItemProgress(item, wantWav ? 82 : 90, `保存 ${mediaFilename}...`);
+        const mp4Res = await saveBlobViaDownloads(
+          new Blob([mediaBytes], { type: captured.mimeType || 'video/mp4' }),
+          mediaFilename,
+          { site: 'google-flow', subfolder: sub, expectedTitle: item.rawTitle || item.title, preferredExt: defaultExt }
+        );
+        if (!mp4Res.ok) return mp4Res;
+        const base = String(mp4Res.filename || mediaFilename).replace(/\\/g, '/').split('/').pop();
+        savedNames.push(base);
+        if (!mp4Hash) mp4Hash = await computeSha256Hex(mediaBytes);
+        await recordContentHash(mp4Hash, base, mediaBytes.byteLength, 'google-flow');
+      }
     }
+
     if (wantWav && wavResult) {
-      setItemProgress(item, 94, `保存 ${wavFilename} (${formatBytes(wavResult.wavBytes.byteLength)})...`);
-      const wavRes = await saveBlobViaDownloads(
-        new Blob([wavResult.wavBytes], { type: 'audio/wav' }),
-        wavFilename,
-        { site: 'google-flow', subfolder: sub, expectedTitle: item.rawTitle || item.title, preferredExt: 'wav' }
-      );
-      if (!wavRes.ok) return wavRes;
-      savedNames.push(wavRes.filename || wavFilename);
+      let dupWav = null;
+      let wavHash = '';
+      if (skipDup) {
+        setItemProgress(item, 90, '校验 WAV 是否重复...');
+        const dup = await checkDownloadsDuplicateByContent(wavResult.wavBytes, 'google-flow');
+        wavHash = dup.hash;
+        dupWav = dup.duplicateOf;
+        if (!dupWav) {
+          const byName = await checkDownloadsDuplicateByName(wavFilename, sub);
+          if (byName && byName.fileSize === wavResult.wavBytes.byteLength) dupWav = byName.filename;
+        }
+      }
+      if (dupWav) {
+        skippedReasons.push(`WAV 重复（同 ${dupWav}）`);
+      } else {
+        setItemProgress(item, 94, `保存 ${wavFilename} (${formatBytes(wavResult.wavBytes.byteLength)})...`);
+        const wavRes = await saveBlobViaDownloads(
+          new Blob([wavResult.wavBytes], { type: 'audio/wav' }),
+          wavFilename,
+          { site: 'google-flow', subfolder: sub, expectedTitle: item.rawTitle || item.title, preferredExt: 'wav' }
+        );
+        if (!wavRes.ok) return wavRes;
+        const base = String(wavRes.filename || wavFilename).replace(/\\/g, '/').split('/').pop();
+        savedNames.push(base);
+        if (!wavHash) wavHash = await computeSha256Hex(wavResult.wavBytes);
+        await recordContentHash(wavHash, base, wavResult.wavBytes.byteLength, 'google-flow');
+      }
+    }
+
+    if (savedNames.length === 0 && skippedReasons.length > 0) {
+      return { ok: true, skipped: true, skipReason: skippedReasons.join('；'), filename: '' };
     }
     setItemProgress(item, 100, '100% · 已完成');
     return { ok: true, filename: savedNames.join(' + ') };
@@ -1546,7 +1778,7 @@
     const trimSilence = Boolean(state.settings.trimSilence);
     const sub = resolveTargetSubfolder('google-flow');
 
-    const needBlobCapture = Boolean(state.customDirHandle) || (quality !== 'gif' && audioMode !== 'mp4_only');
+    const needBlobCapture = Boolean(state.customDirHandle) || (quality !== 'gif' && audioMode !== 'mp4_only') || (state.settings.skipDuplicates !== false);
     const hookOk = needBlobCapture ? await pingPageHook() : false;
     const useBlobCapture = needBlobCapture && hookOk;
 
@@ -1795,11 +2027,12 @@
           : (state.running ? 0.15 : 0);
         const pct = Math.min(100, Math.round(((b.completed + activeFrac) / b.total) * 100));
         dom.batchProgFill.style.width = `${pct}%`;
-        dom.batchProgFill.classList.toggle('fail', !state.running && b.ok === 0 && b.fail > 0);
-        dom.batchProgFill.classList.toggle('warn', !state.running && b.ok > 0 && b.fail > 0);
+        dom.batchProgFill.classList.toggle('fail', !state.running && b.ok === 0 && b.skipped === 0 && b.fail > 0);
+        dom.batchProgFill.classList.toggle('warn', !state.running && (b.ok > 0 || b.skipped > 0) && b.fail > 0);
+        const skipPart = b.skipped > 0 ? `，跳过 ${b.skipped}` : '';
         dom.batchProgText.textContent = state.running
-          ? `总进度 ${Math.min(b.completed + 1, b.total)}/${b.total}（成功 ${b.ok}，失败 ${b.fail}） · ${pct}%`
-          : `本轮结束 ${b.completed}/${b.total}（成功 ${b.ok}，失败 ${b.fail}） · ${pct}%`;
+          ? `总进度 ${Math.min(b.completed + 1, b.total)}/${b.total}（成功 ${b.ok}${skipPart}，失败 ${b.fail}） · ${pct}%`
+          : `本轮结束 ${b.completed}/${b.total}（成功 ${b.ok}${skipPart}，失败 ${b.fail}） · ${pct}%`;
       }
     }
 
@@ -1902,10 +2135,20 @@
       return { ok: false, contextInvalidated: true, error: formatFriendlyError(res.error) };
     }
 
-    if (res && res.ok) {
+    if (res && res.ok && res.skipped) {
+      item.status = 'skipped';
+      item.checked = false;
+      item.error = '';
+      item.skipNote = res.skipReason || '已存在重复文件，已跳过';
+      item.progressPercent = 100;
+      item.progressLabel = '';
+      await markDownloaded(item.key);
+      setLog(`⏭ 已跳过 ${item.title}：${item.skipNote}`);
+    } else if (res && res.ok) {
       item.status = 'done';
       item.checked = false;
       item.error = '';
+      item.skipNote = '';
       item.progressPercent = 100;
       item.progressLabel = '';
       await markDownloaded(item.key);
@@ -1913,6 +2156,7 @@
     } else {
       item.status = 'error';
       item.error = formatFriendlyError(res && res.error);
+      item.skipNote = '';
       item.progressPercent = null;
       item.progressLabel = '';
       setLog(`失败 ✕ ${item.title}：${item.error}`);
@@ -1954,29 +2198,32 @@
 
     state.running = true;
     state.stopRequested = false;
-    state.batch = { total: queue.length, completed: 0, ok: 0, fail: 0 };
+    state.batch = { total: queue.length, completed: 0, ok: 0, skipped: 0, fail: 0 };
     render();
 
     for (let i = 0; i < queue.length; i++) {
       if (state.stopRequested) {
         if (!state.contextInvalidated) {
-          setLog(`已手动停止（已完成 ${state.batch.ok}，失败 ${state.batch.fail}）`);
+          setLog(`已手动停止（成功 ${state.batch.ok}，跳过 ${state.batch.skipped}，失败 ${state.batch.fail}）`);
         }
         break;
       }
       const item = queue[i];
-      setLog(`[${i + 1}/${queue.length}] 开始下载：${item.title}`);
+      setLog(`[${i + 1}/${queue.length}] 开始检查并下载：${item.title}`);
       const res = await downloadSingleItem(item);
       if (res && res.contextInvalidated) {
         break;
       }
       state.batch.completed++;
-      if (res && res.ok) state.batch.ok++;
+      if (res && res.ok && res.skipped) state.batch.skipped++;
+      else if (res && res.ok) state.batch.ok++;
       else state.batch.fail++;
       updateProgressBarsOnly();
 
+      // Skip long cooldown if item was skipped instantaneously (zero network request)
       if (i < queue.length - 1 && !state.stopRequested) {
-        await sleep(Math.max(500, Number(state.settings.delayMs) || 1800));
+        const waitMs = (res && res.skipped) ? 180 : Math.max(500, Number(state.settings.delayMs) || 1800);
+        await sleep(waitMs);
       }
     }
 
@@ -1984,7 +2231,8 @@
     state.tempDodgeSide = null;
     applyPanelDockSide();
     if (!state.stopRequested && !state.contextInvalidated) {
-      setLog(`批量任务完成：成功 ${state.batch.ok}，失败 ${state.batch.fail}`);
+      const skipPart = state.batch.skipped > 0 ? `，跳过 ${state.batch.skipped}` : '';
+      setLog(`批量任务完成：成功 ${state.batch.ok}${skipPart}，失败 ${state.batch.fail}`);
     }
     state.stopRequested = false;
     render();
@@ -2109,6 +2357,7 @@
         .item-title { color: #f8fafc; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
         .item-sub { font-size: 11px; color: #94a3b8; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
         .item-err { font-size: 11px; color: #f87171; margin-top: 2px; }
+        .item-note { font-size: 11px; color: #fbbf24; margin-top: 2px; }
         .batch-prog {
           display: flex; flex-direction: column; gap: 4px;
           padding-top: 2px;
@@ -2171,6 +2420,7 @@
         .st-idle { color: #94a3b8; }
         .st-downloading { background: rgba(56,189,248,0.18); color: #38bdf8; }
         .st-done { background: rgba(34,197,94,0.18); color: #4ade80; }
+        .st-skipped { background: rgba(251,191,36,0.18); color: #fbbf24; }
         .st-error { background: rgba(248,113,113,0.18); color: #f87171; }
         .mini-dl {
           background: rgba(148,163,184,0.16); color: #e2e8f0; border: none;
@@ -2221,6 +2471,9 @@
             </select>
             <label class="chk" title="勾选后自动建子目录；选定自定义目录时默认取消（直接平铺写入）">
               <input type="checkbox" id="chkSubfolder" /> 分目录
+            </label>
+            <label class="chk" title="下载前预检同名文件，写盘前按 SHA-256 校验内容去重，避免产生 _2 / (1) 重复副本">
+              <input type="checkbox" id="chkSkipDup" /> 跳过重复
             </label>
           </div>
 
@@ -2291,6 +2544,7 @@
     dom.selFormat = shadow.getElementById('selFormat');
     dom.selDelay = shadow.getElementById('selDelay');
     dom.chkSubfolder = shadow.getElementById('chkSubfolder');
+    dom.chkSkipDup = shadow.getElementById('chkSkipDup');
     dom.audioModeRow = shadow.getElementById('audioModeRow');
     dom.selAudioMode = shadow.getElementById('selAudioMode');
     dom.lblTrimSilence = shadow.getElementById('lblTrimSilence');
@@ -2358,6 +2612,10 @@
       render();
     });
 
+    dom.chkSkipDup.addEventListener('change', () => {
+      saveSettings({ skipDuplicates: dom.chkSkipDup.checked });
+    });
+
     dom.selAudioMode.addEventListener('change', () => {
       saveSettings({ googleFlowAudioMode: dom.selAudioMode.value });
       render();
@@ -2394,7 +2652,7 @@
       render();
     });
     dom.btnUndone.addEventListener('click', () => {
-      getFilteredItems().forEach((it) => (it.checked = it.status !== 'done'));
+      getFilteredItems().forEach((it) => (it.checked = it.status !== 'done' && it.status !== 'skipped'));
       render();
     });
     dom.btnNone.addEventListener('click', () => {
@@ -2466,6 +2724,7 @@
 
     dom.selDelay.value = String(state.settings.delayMs || 1800);
     dom.chkSubfolder.checked = state.settings.useSubfolder !== false;
+    dom.chkSkipDup.checked = state.settings.skipDuplicates !== false;
 
     // Google Flow audio conversion controls
     const isGfVideo = state.site === 'google-flow' && (state.settings.googleFlowQuality || '720p') !== 'gif';
@@ -2582,6 +2841,13 @@
           info.appendChild(pWrap);
         }
 
+        if (item.skipNote) {
+          const n = document.createElement('div');
+          n.className = 'item-note';
+          n.textContent = `⏭ ${item.skipNote}`;
+          info.appendChild(n);
+        }
+
         if (item.error) {
           const e = document.createElement('div');
           e.className = 'item-err';
@@ -2593,6 +2859,7 @@
         st.className = `st st-${item.status}`;
         st.textContent =
           item.status === 'done' ? '✓ 已下' :
+          item.status === 'skipped' ? '⏭ 跳过' :
           item.status === 'downloading'
             ? (typeof item.progressPercent === 'number' ? `${item.progressPercent}%` : '下载中')
             : item.status === 'error' ? '失败' : '';
