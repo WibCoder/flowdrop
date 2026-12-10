@@ -43,6 +43,7 @@
     logText: '就绪：点击「扫描」或直接勾选后一键下载',
     pendingDownloadWaiter: null,
     pendingBlobCapture: null,
+    pendingMainFetches: new Map(),
     activeItem: null,
     batch: { total: 0, completed: 0, ok: 0, fail: 0 }
   };
@@ -1153,8 +1154,50 @@
       if (state.pendingBlobCapture && (!msg.reqId || state.pendingBlobCapture.reqId === msg.reqId)) {
         state.pendingBlobCapture.resolve({ ok: false, error: msg.error || '读取 Blob 失败' });
       }
+      return;
+    }
+    if (msg.type === 'FBD_MAIN_FETCH_PROGRESS') {
+      const entry = msg.reqId && state.pendingMainFetches.get(msg.reqId);
+      if (entry && entry.onProgress) {
+        entry.onProgress(msg.received || 0, msg.total || 0);
+      }
+      return;
+    }
+    if (msg.type === 'FBD_MAIN_FETCH_RESULT') {
+      const entry = msg.reqId && state.pendingMainFetches.get(msg.reqId);
+      if (entry) {
+        state.pendingMainFetches.delete(msg.reqId);
+        clearTimeout(entry.timer);
+        entry.resolve(msg);
+      }
     }
   });
+
+  function mainWorldFetch(url, item, labelPrefix = '', timeoutMs = 120000) {
+    return new Promise((resolve) => {
+      const reqId = `mf_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+      const timer = setTimeout(() => {
+        state.pendingMainFetches.delete(reqId);
+        resolve({ ok: false, status: 0, error: '页内拉取超时' });
+      }, timeoutMs);
+
+      state.pendingMainFetches.set(reqId, {
+        timer,
+        resolve,
+        onProgress(received, total) {
+          if (!item) return;
+          if (total > 0) {
+            const pct = Math.min(99, Math.round((received / total) * 100));
+            setItemProgress(item, pct, `${labelPrefix}${pct}% · ${formatBytes(received)} / ${formatBytes(total)}`);
+          } else {
+            setItemProgress(item, null, `${labelPrefix}已接收 ${formatBytes(received)}...`);
+          }
+        }
+      });
+
+      window.postMessage({ __flowdrop: true, type: 'FBD_MAIN_FETCH', reqId, url }, '*');
+    });
+  }
 
   async function saveBlobViaDownloads(blob, filename, { site, subfolder, expectedTitle, preferredExt }) {
     const blobUrl = URL.createObjectURL(blob);
@@ -1229,82 +1272,59 @@
     const cleanFile = `${sanitizeFilename(item.title, 'track')}${shortId ? '_' + shortId : ''}.${fmt}`;
     const apiUrl = `${location.origin}/__api/download/audio/${item.songId}?format=${fmt}`;
     const targetSubfolder = resolveTargetSubfolder('flow-music');
+    const mime = fmt === 'mp3' ? 'audio/mpeg' : 'audio/wav';
 
-    // Direct write to user-chosen local folder (bypasses Downloads completely!)
-    if (state.customDirHandle && item.songId) {
-      try {
-        setItemProgress(item, null, `拉取 ${fmt.toUpperCase()} 中...`);
-        setLog(`直写本地目录 (${state.customDirHandle.name}): ${item.title}`);
-        const buf = await fetchArrayBufferWithProgress(apiUrl, item, '');
-        setItemProgress(item, 99, `写入 📁 ${state.customDirHandle.name}...`);
-        const savedName = await writeUniqueFileToDir(
-          state.customDirHandle,
-          state.settings.useSubfolder ? targetSubfolder : '',
+    // Layer 1 (Primary): MAIN-world same-origin streaming fetch (exact cookies + Referer, live MB progress, zero wrong-track bug!)
+    if (item.songId && await pingPageHook()) {
+      setItemProgress(item, null, `拉取 ${fmt.toUpperCase()} 中...`);
+      setLog(`下载中 (${fmt.toUpperCase()}): ${item.title}`);
+      let fetchRes = await mainWorldFetch(apiUrl, item, '');
+
+      // Auto backoff once on HTTP 429 rate-limit
+      if ((!fetchRes || !fetchRes.ok) && fetchRes && fetchRes.status === 429) {
+        setItemProgress(item, null, '触发频率限制，等待 4 秒后自动重试...');
+        await sleep(4000);
+        fetchRes = await mainWorldFetch(apiUrl, item, '');
+      }
+
+      if (fetchRes && fetchRes.ok && fetchRes.buffer && fetchRes.buffer.byteLength > 0) {
+        if (state.customDirHandle) {
+          setItemProgress(item, 99, `写入 📁 ${state.customDirHandle.name}...`);
+          const savedName = await writeUniqueFileToDir(
+            state.customDirHandle,
+            state.settings.useSubfolder ? targetSubfolder : '',
+            cleanFile,
+            new Uint8Array(fetchRes.buffer)
+          );
+          setItemProgress(item, 100, `100% · 已写入 ${savedName}`);
+          return { ok: true, filename: savedName };
+        }
+
+        setItemProgress(item, 99, `保存 ${cleanFile}...`);
+        const dlRes = await saveBlobViaDownloads(
+          new Blob([fetchRes.buffer], { type: fetchRes.contentType || mime }),
           cleanFile,
-          new Uint8Array(buf)
+          { site: 'flow-music', subfolder: targetSubfolder, expectedTitle: item.title, preferredExt: fmt }
         );
-        setItemProgress(item, 100, `100% · 已写入 ${savedName}`);
-        return { ok: true, filename: savedName };
-      } catch (err) {
-        setLog(`直写失败，尝试常规下载：${String(err && err.message ? err.message : err)}`);
+        if (dlRes && dlRes.ok) {
+          setItemProgress(item, 100, '100% · 已完成');
+          return dlRes;
+        }
+      } else if (fetchRes && !fetchRes.ok) {
+        setLog(`接口拉取返回 ${fetchRes.error || '失败'}，切换页面菜单兜底：${item.title}`);
       }
     }
 
-    // Layer 1: Direct chrome.downloads via background (cookies included, zero RAM bloat)
-    if (item.songId) {
-      setItemProgress(item, null, `直连下载中 (${fmt.toUpperCase()})...`);
-      setLog(`下载中 (直连): ${item.title} [${fmt.toUpperCase()}]`);
-      const res = await chrome.runtime.sendMessage({
-        type: 'DOWNLOAD_DIRECT',
-        url: apiUrl,
-        filename: cleanFile,
-        useSubfolder: state.settings.useSubfolder,
-        subfolder: targetSubfolder
-      });
-      if (res && res.ok) return { ok: true, filename: res.filename };
-    }
-
-    // Layer 2: Same-origin fetch inside page context -> blob -> <a download>
-    if (item.songId) {
-      try {
-        setItemProgress(item, null, '页内拉取音频流...');
-        setLog(`切换页内流下载: ${item.title}`);
-        const resp = await fetch(apiUrl, { credentials: 'include' });
-        if (resp.ok) {
-          const blob = await resp.blob();
-          const blobUrl = URL.createObjectURL(blob);
-          await chrome.runtime.sendMessage({
-            type: 'SET_PENDING_ROUTE',
-            site: 'flow-music',
-            origin: location.origin,
-            useSubfolder: state.settings.useSubfolder,
-            subfolder: targetSubfolder,
-            expectedTitle: item.title,
-            preferredExt: fmt,
-            ttlMs: 30000
-          });
-          const waiter = waitForBackgroundDownload(12000, 40000);
-          const a = document.createElement('a');
-          a.href = blobUrl;
-          a.download = cleanFile;
-          a.style.display = 'none';
-          document.body.appendChild(a);
-          a.click();
-          a.remove();
-          const waitRes = await waiter.awaitResult();
-          setTimeout(() => URL.revokeObjectURL(blobUrl), 10000);
-          if (waitRes.ok) return waitRes;
-        }
-      } catch (_) {}
-    }
-
-    // Layer 3: UI Menu automation fallback (resilient if API path changes!)
+    // Layer 2 (Fallback): UI Menu automation with strict menu reset + deepHover
+    await closeOpenMenus();
+    setItemProgress(item, 20, '切换页面菜单触发...');
     setLog(`切换页面菜单自动点击: ${item.title}`);
+
     let moreBtn = item.moreBtn && item.moreBtn.isConnected ? item.moreBtn : null;
     if (!moreBtn && item.el && item.el.isConnected) {
       item.el.scrollIntoView({ behavior: 'instant', block: 'center' });
       await sleep(250);
-      dispatchPointerHover(item.el);
+      deepHover(item.el, 2);
       await sleep(250);
       moreBtn = item.el.querySelector('button[aria-label^="More options"], button[aria-label*="更多选项"]');
     }
@@ -1313,7 +1333,7 @@
     }
 
     moreBtn.scrollIntoView({ behavior: 'instant', block: 'center' });
-    await sleep(200);
+    await sleep(250);
     const menuItems = await openMenuFromButton(moreBtn);
 
     const dlItem = menuItems.find(matchesDownloadMenuItem) || await waitFor(() => {
@@ -1325,23 +1345,26 @@
       return { ok: false, error: menuItems.length ? '菜单中未找到 Download 项' : '点击 More options 后菜单未弹出' };
     }
 
-    dispatchPointerHover(dlItem);
+    deepHover(dlItem, 2);
     await sleep(300);
 
     const fmtRegex = fmt === 'mp3' ? /\bMP3\b/i : /\bWAV\b/i;
-    let fmtItem = getVisibleMenuItems().find((m) => fmtRegex.test(getMenuItemLabel(m)));
+    let fmtItem = await waitFor(() => {
+      return getVisibleMenuItems().find((m) => fmtRegex.test(getMenuItemLabel(m)));
+    }, 900, 80);
+
     if (!fmtItem) {
       try { dlItem.focus({ preventScroll: true }); } catch (_) {}
       pressKey(dlItem, 'ArrowRight');
       fmtItem = await waitFor(() => {
         return getVisibleMenuItems().find((m) => fmtRegex.test(getMenuItemLabel(m)));
-      }, 1200);
+      }, 900, 80);
     }
     if (!fmtItem) {
-      try { dlItem.click(); } catch (_) {}
+      dispatchRealClick(dlItem);
       fmtItem = await waitFor(() => {
         return getVisibleMenuItems().find((m) => fmtRegex.test(getMenuItemLabel(m)));
-      }, 1200);
+      }, 1000, 80);
     }
 
     if (!fmtItem) {
@@ -1357,11 +1380,11 @@
       subfolder: targetSubfolder,
       expectedTitle: item.title,
       preferredExt: fmt,
-      ttlMs: 35000
+      ttlMs: 40000
     });
 
     const waiter = waitForBackgroundDownload(25000, 60000);
-    try { fmtItem.click(); } catch (_) { dispatchRealClick(fmtItem); }
+    dispatchRealClick(fmtItem);
     const result = await waiter.awaitResult();
     await closeOpenMenus();
     return result;

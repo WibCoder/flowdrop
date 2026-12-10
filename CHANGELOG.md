@@ -1,5 +1,11 @@
 # Changelog
 
+## [2.0.2] - 2026-12-10
+
+### Fixed
+- **Flow Music batch downloads**: Moved same-origin streaming `fetch` into `page_hook.js` (MAIN world) so Flow Music receives exact page `Referer` + `Sec-Fetch-Site: same-origin` + cookies (eliminates 403s that caused fallback to UI menus, gives real-time MB/% progress, guarantees exact `songId` matching across all tracks, and retries once after 4s on HTTP 429).
+- Hardened Flow Music Layer 2 UI menu fallback with `closeOpenMenus()` + `deepHover()` so `Download -> WAV/MP3` submenu opens reliably if the API path ever changes.
+
 ## [2.0.1] - 2026-12-10
 
 ### Added

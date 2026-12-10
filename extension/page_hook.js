@@ -134,6 +134,100 @@
 
     if (msg.type === 'FBD_PING_HOOK') {
       window.postMessage({ __flowdrop: true, type: 'FBD_PONG_HOOK' }, '*');
+      return;
+    }
+
+    if (msg.type === 'FBD_MAIN_FETCH') {
+      const reqId = msg.reqId || String(Date.now());
+      const url = msg.url;
+      (async () => {
+        try {
+          const resp = await window.fetch(url, {
+            method: 'GET',
+            credentials: 'include',
+            mode: 'same-origin'
+          });
+          if (!resp.ok) {
+            window.postMessage({
+              __flowdrop: true,
+              type: 'FBD_MAIN_FETCH_RESULT',
+              reqId,
+              ok: false,
+              status: resp.status,
+              error: `HTTP ${resp.status}`
+            }, '*');
+            return;
+          }
+
+          const total = Number(resp.headers.get('content-length')) || 0;
+          const contentType = resp.headers.get('content-type') || '';
+          let buffer;
+
+          if (resp.body && resp.body.getReader) {
+            const reader = resp.body.getReader();
+            const chunks = [];
+            let received = 0;
+            let lastEmit = 0;
+            while (true) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              chunks.push(value);
+              received += value.byteLength;
+              const now = Date.now();
+              if (now - lastEmit >= 200) {
+                lastEmit = now;
+                window.postMessage({
+                  __flowdrop: true,
+                  type: 'FBD_MAIN_FETCH_PROGRESS',
+                  reqId,
+                  received,
+                  total
+                }, '*');
+              }
+            }
+            window.postMessage({
+              __flowdrop: true,
+              type: 'FBD_MAIN_FETCH_PROGRESS',
+              reqId,
+              received,
+              total: total || received
+            }, '*');
+            const merged = new Uint8Array(received);
+            let pos = 0;
+            for (const c of chunks) {
+              merged.set(c, pos);
+              pos += c.byteLength;
+            }
+            buffer = merged.buffer;
+          } else {
+            buffer = await resp.arrayBuffer();
+          }
+
+          window.postMessage(
+            {
+              __flowdrop: true,
+              type: 'FBD_MAIN_FETCH_RESULT',
+              reqId,
+              ok: true,
+              status: resp.status,
+              contentType,
+              size: buffer.byteLength,
+              buffer
+            },
+            '*',
+            [buffer]
+          );
+        } catch (err) {
+          window.postMessage({
+            __flowdrop: true,
+            type: 'FBD_MAIN_FETCH_RESULT',
+            reqId,
+            ok: false,
+            status: 0,
+            error: String(err && err.message ? err.message : err)
+          }, '*');
+        }
+      })();
     }
   });
 })();
