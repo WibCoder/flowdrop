@@ -18,6 +18,8 @@
   const state = {
     site: 'unknown', // 'flow-music' | 'google-flow' | 'generic'
     open: false,
+    dockSide: 'right', // 'right' | 'left'
+    tempDodgeSide: null, // temporarily opposite side while downloading an occluded card
     items: [], // { id, key, title, subtitle, songId?, el?, status, error?, checked }
     running: false,
     stopRequested: false,
@@ -114,6 +116,50 @@
     lastHoveredChain = [];
   }
 
+  function getHitElementIgnoringPanel(x, y) {
+    if (typeof document.elementsFromPoint === 'function') {
+      const stack = document.elementsFromPoint(x, y) || [];
+      for (const node of stack) {
+        if (node && node.nodeType === 1 && !node.closest('#flow-batch-dl-root')) {
+          return node;
+        }
+      }
+    }
+    const single = document.elementFromPoint(x, y);
+    if (single && !single.closest('#flow-batch-dl-root')) return single;
+    return null;
+  }
+
+  function applyPanelDockSide() {
+    const host = document.getElementById('flow-batch-dl-root');
+    if (!host) return;
+    const side = state.tempDodgeSide || state.dockSide || 'right';
+    if (side === 'left') {
+      host.style.left = '18px';
+      host.style.right = 'auto';
+    } else {
+      host.style.right = '18px';
+      host.style.left = 'auto';
+    }
+  }
+
+  function rectsOverlap(a, b) {
+    return a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
+  }
+
+  async function dodgePanelIfOccluding(card) {
+    const host = document.getElementById('flow-batch-dl-root');
+    if (!host || !card || !card.isConnected) return;
+    const pRect = host.getBoundingClientRect();
+    const cRect = card.getBoundingClientRect();
+    if (pRect.width > 0 && cRect.width > 0 && rectsOverlap(pRect, cRect)) {
+      const curSide = state.tempDodgeSide || state.dockSide || 'right';
+      state.tempDodgeSide = curSide === 'right' ? 'left' : 'right';
+      applyPanelDockSide();
+      await sleep(160);
+    }
+  }
+
   // Emulate real Chromium HitTest hover: fires non-bubbling pointerenter/mouseenter
   // across the full elementFromPoint -> target -> parent ancestor chain (up to 4 levels)
   // AND key inner elements so Angular/React listeners on wrappers always fire.
@@ -125,8 +171,9 @@
     const base = { bubbles: true, cancelable: true, view: window, clientX: x, clientY: y };
     const pBase = { ...base, pointerId: 1, pointerType: 'mouse', isPrimary: true };
 
-    const hitEl = document.elementFromPoint(x, y);
-    const deepest = (hitEl && (el.contains(hitEl) || hitEl.contains(el))) ? hitEl : el;
+    const hitEl = getHitElementIgnoringPanel(x, y);
+    const innerVisual = el.querySelector('img, video, [aria-label*="缩略图"], [aria-label*="视频"], [aria-label*="thumbnail" i]');
+    const deepest = (hitEl && (el.contains(hitEl) || hitEl.contains(el))) ? hitEl : (innerVisual || el);
 
     const chain = [];
     const seen = new Set();
@@ -175,7 +222,11 @@
       /更多选项|More options|more_vert/i.test(
         (b.getAttribute('aria-label') || '') + ' ' + (b.innerText || b.textContent || '')
       );
-    const searchRoots = [card, card.parentElement].filter(Boolean);
+    const searchRoots = [card];
+    // Only include parentElement if it does NOT contain sibling [role="group"] cards (avoid stealing #1's button for #2!)
+    if (card.parentElement && card.parentElement.querySelectorAll('[role="group"]').length <= 1) {
+      searchRoots.push(card.parentElement);
+    }
     for (const root of searchRoots) {
       const btns = Array.from(root.querySelectorAll('button')).filter((b) => !b.closest('#flow-batch-dl-root'));
       const exact = btns.find(isMoreBtn);
@@ -191,8 +242,8 @@
     const rect = card.getBoundingClientRect();
     const x = rect.left + Math.max(8, rect.width / 2);
     const y = rect.top + Math.max(8, rect.height / 2);
-    const hit = document.elementFromPoint(x, y) || card;
-    const target = card.contains(hit) ? hit : card;
+    const hit = getHitElementIgnoringPanel(x, y) || card;
+    const target = card.contains(hit) ? hit : (card.querySelector('img, video') || card);
     const ev = new MouseEvent('contextmenu', {
       bubbles: true, cancelable: true, view: window,
       button: 2, buttons: 2, clientX: x, clientY: y
@@ -1519,6 +1570,9 @@
       card.scrollIntoView({ behavior: 'instant', block: 'center' });
       await sleep(300);
 
+      // Auto-dodge our floating panel if it sits on top of this card (e.g. right-column #2 cards!)
+      await dodgePanelIfOccluding(card);
+
       // Clear previous card hover so Google Flow mounts this card's overlay toolbar
       clearPreviousHover();
       await sleep(80);
@@ -1851,6 +1905,8 @@
     }
 
     state.running = false;
+    state.tempDodgeSide = null;
+    applyPanelDockSide();
     if (!state.stopRequested) {
       setLog(`批量任务完成：成功 ${state.batch.ok}，失败 ${state.batch.fail}`);
     }
@@ -2059,6 +2115,7 @@
             <span class="badge" id="siteBadge">识别中</span>
           </div>
           <div class="row">
+            <button class="icon-btn" id="btnDock" title="切换面板靠左/靠右停靠">⇄</button>
             <button class="icon-btn" id="btnScan" title="重新扫描当前页">扫描</button>
             <button class="icon-btn" id="btnClose" title="收起面板">—</button>
           </div>
@@ -2134,6 +2191,7 @@
     dom.panel = shadow.getElementById('panel');
     dom.verTag = shadow.getElementById('verTag');
     dom.siteBadge = shadow.getElementById('siteBadge');
+    dom.btnDock = shadow.getElementById('btnDock');
     dom.btnScan = shadow.getElementById('btnScan');
     dom.btnClose = shadow.getElementById('btnClose');
     dom.selFormat = shadow.getElementById('selFormat');
@@ -2177,6 +2235,11 @@
     dom.btnClose.addEventListener('click', () => {
       state.open = false;
       render();
+    });
+    dom.btnDock.addEventListener('click', () => {
+      state.dockSide = (state.tempDodgeSide || state.dockSide) === 'right' ? 'left' : 'right';
+      state.tempDodgeSide = null;
+      applyPanelDockSide();
     });
     dom.btnScan.addEventListener('click', () => rescan(true));
     dom.btnScrollScan.addEventListener('click', () => autoScrollAndScan());

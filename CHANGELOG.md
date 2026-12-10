@@ -1,5 +1,14 @@
 # Changelog
 
+## [2.0.3] - 2026-12-10
+
+### Fixed
+- **Google Flow right-column (`#2`) cards failing**: Our own right-docked floating panel was sitting directly over right-column cards, causing `elementFromPoint` to hit the panel instead of the card!
+  - Replaced `elementFromPoint` with `elementsFromPoint` filtering out `#flow-batch-dl-root`.
+  - Added automatic panel dodging (`dodgePanelIfOccluding`): when downloading a card overlapped by the panel, FlowDrop automatically slides to the opposite side so the card and its menu are 100% uncovered, then returns after the batch finishes.
+  - Added manual left/right dock toggle button (`⇄`) in the panel header.
+  - Prevented `findMoreOptionsNearCard` from searching shared multi-card row parents.
+
 ## [2.0.2] - 2026-12-10
 
 ### Fixed
