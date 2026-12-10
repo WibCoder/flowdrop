@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.0.4] - 2026-12-10
+
+### Improved
+- Replaced raw English `Extension context invalidated.` errors with a prominent Chinese reload banner (**「扩展已更新/重载，请刷新当前页面后再下载」** + one-click **`🔄 刷新页面`** button) and fail-fast queue stop so remaining items are not spammed with red error states.
+- Cleared stale error labels on queued items at the start of each new batch run.
+- Color-coded the batch progress bar on partial failures (amber) and all-failures (red).
+
 ## [2.0.3] - 2026-12-10
 
 ### Fixed

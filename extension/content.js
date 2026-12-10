@@ -47,6 +47,7 @@
     pendingBlobCapture: null,
     pendingMainFetches: new Map(),
     activeItem: null,
+    contextInvalidated: false,
     batch: { total: 0, completed: 0, ok: 0, fail: 0 }
   };
 
@@ -1794,9 +1795,11 @@
           : (state.running ? 0.15 : 0);
         const pct = Math.min(100, Math.round(((b.completed + activeFrac) / b.total) * 100));
         dom.batchProgFill.style.width = `${pct}%`;
+        dom.batchProgFill.classList.toggle('fail', !state.running && b.ok === 0 && b.fail > 0);
+        dom.batchProgFill.classList.toggle('warn', !state.running && b.ok > 0 && b.fail > 0);
         dom.batchProgText.textContent = state.running
           ? `总进度 ${Math.min(b.completed + 1, b.total)}/${b.total}（成功 ${b.ok}，失败 ${b.fail}） · ${pct}%`
-          : `本轮完成 ${b.completed}/${b.total}（成功 ${b.ok}，失败 ${b.fail}） · 100%`;
+          : `本轮结束 ${b.completed}/${b.total}（成功 ${b.ok}，失败 ${b.fail}） · ${pct}%`;
       }
     }
 
@@ -1827,7 +1830,43 @@
     }
   }
 
+  function isExtensionContextValid() {
+    try {
+      return Boolean(typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.id);
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function isContextInvalidError(err) {
+    const s = String(err && err.message ? err.message : err || '');
+    return /Extension context invalidated|context invalidated/i.test(s);
+  }
+
+  function formatFriendlyError(err) {
+    const s = String(err && err.message ? err.message : err || '下载失败');
+    if (isContextInvalidError(s)) {
+      return '扩展刚更新或重载，请按 F5 刷新当前页面后重试';
+    }
+    return s;
+  }
+
+  function triggerContextInvalidatedNotice() {
+    state.contextInvalidated = true;
+    state.running = false;
+    state.stopRequested = true;
+    state.tempDodgeSide = null;
+    applyPanelDockSide();
+    setLog('扩展已更新或重载，请点击上方「立即刷新页面」或按 F5 后继续');
+    render();
+  }
+
   async function downloadSingleItem(item) {
+    if (!isExtensionContextValid()) {
+      triggerContextInvalidatedNotice();
+      return { ok: false, contextInvalidated: true, error: '扩展刚更新或重载，请按 F5 刷新当前页面后重试' };
+    }
+
     item.status = 'downloading';
     item.error = '';
     item.progressPercent = null;
@@ -1841,7 +1880,26 @@
       else if (state.site === 'google-flow') res = await downloadGoogleFlowItem(item);
       else res = await downloadGenericItem(item);
     } catch (err) {
-      res = { ok: false, error: String(err && err.message ? err.message : err) };
+      if (isContextInvalidError(err)) {
+        item.status = 'idle';
+        item.error = '';
+        item.progressPercent = null;
+        item.progressLabel = '';
+        state.activeItem = null;
+        triggerContextInvalidatedNotice();
+        return { ok: false, contextInvalidated: true, error: formatFriendlyError(err) };
+      }
+      res = { ok: false, error: formatFriendlyError(err) };
+    }
+
+    if (res && !res.ok && isContextInvalidError(res.error)) {
+      item.status = 'idle';
+      item.error = '';
+      item.progressPercent = null;
+      item.progressLabel = '';
+      state.activeItem = null;
+      triggerContextInvalidatedNotice();
+      return { ok: false, contextInvalidated: true, error: formatFriendlyError(res.error) };
     }
 
     if (res && res.ok) {
@@ -1854,7 +1912,7 @@
       setLog(`已完成 ✓ ${item.title}`);
     } else {
       item.status = 'error';
-      item.error = (res && res.error) || '下载失败';
+      item.error = formatFriendlyError(res && res.error);
       item.progressPercent = null;
       item.progressLabel = '';
       setLog(`失败 ✕ ${item.title}：${item.error}`);
@@ -1866,10 +1924,23 @@
 
   async function runBatchQueue(targetItems) {
     if (state.running) return;
+    if (!isExtensionContextValid()) {
+      triggerContextInvalidatedNotice();
+      return;
+    }
+
     const queue = targetItems || getFilteredItems().filter((it) => it.checked);
     if (!queue.length) {
       setLog('请先勾选至少 1 个条目');
       return;
+    }
+
+    // Clear stale error messages on items queued for this run
+    for (const it of queue) {
+      if (it.status === 'error') {
+        it.status = 'idle';
+        it.error = '';
+      }
     }
 
     // Request File System Access permission right inside the user click gesture!
@@ -1888,12 +1959,17 @@
 
     for (let i = 0; i < queue.length; i++) {
       if (state.stopRequested) {
-        setLog(`已手动停止（已完成 ${state.batch.ok}，失败 ${state.batch.fail}）`);
+        if (!state.contextInvalidated) {
+          setLog(`已手动停止（已完成 ${state.batch.ok}，失败 ${state.batch.fail}）`);
+        }
         break;
       }
       const item = queue[i];
       setLog(`[${i + 1}/${queue.length}] 开始下载：${item.title}`);
       const res = await downloadSingleItem(item);
+      if (res && res.contextInvalidated) {
+        break;
+      }
       state.batch.completed++;
       if (res && res.ok) state.batch.ok++;
       else state.batch.fail++;
@@ -1907,7 +1983,7 @@
     state.running = false;
     state.tempDodgeSide = null;
     applyPanelDockSide();
-    if (!state.stopRequested) {
+    if (!state.stopRequested && !state.contextInvalidated) {
       setLog(`批量任务完成：成功 ${state.batch.ok}，失败 ${state.batch.fail}`);
     }
     state.stopRequested = false;
@@ -2051,6 +2127,19 @@
           border-radius: 999px;
           transition: width 0.22s ease;
         }
+        .prog-fill.warn { background: linear-gradient(90deg, #f59e0b, #fbbf24); }
+        .prog-fill.fail { background: linear-gradient(90deg, #dc2626, #f87171); }
+        .reload-banner {
+          display: flex; align-items: center; justify-content: space-between; gap: 8px;
+          padding: 8px 10px; border-radius: 8px;
+          background: rgba(245,158,11,0.16); border: 1px solid rgba(251,191,36,0.45);
+          color: #fde68a; font-size: 11.5px; line-height: 1.4;
+        }
+        .reload-banner button {
+          background: #f59e0b; color: #0f172a; border: none; border-radius: 6px;
+          padding: 4px 9px; font-size: 11.5px; font-weight: 700; cursor: pointer; flex-shrink: 0;
+        }
+        .reload-banner button:hover { background: #fbbf24; }
         .item-prog-wrap {
           margin-top: 5px; display: flex; flex-direction: column; gap: 3px;
         }
@@ -2172,6 +2261,11 @@
             <button class="btn btn-danger hidden" id="btnStop">停止</button>
           </div>
 
+          <div class="reload-banner hidden" id="reloadBanner">
+            <span>扩展已更新/重载，请刷新当前页面后再下载</span>
+            <button id="btnReloadPage">🔄 刷新页面</button>
+          </div>
+
           <div class="batch-prog hidden" id="batchProgWrap">
             <div class="batch-prog-text" id="batchProgText">总进度 0/0</div>
             <div class="prog-track"><div class="prog-fill" id="batchProgFill"></div></div>
@@ -2222,6 +2316,8 @@
     dom.btnNone = shadow.getElementById('btnNone');
     dom.btnStart = shadow.getElementById('btnStart');
     dom.btnStop = shadow.getElementById('btnStop');
+    dom.reloadBanner = shadow.getElementById('reloadBanner');
+    dom.btnReloadPage = shadow.getElementById('btnReloadPage');
     dom.batchProgWrap = shadow.getElementById('batchProgWrap');
     dom.batchProgText = shadow.getElementById('batchProgText');
     dom.batchProgFill = shadow.getElementById('batchProgFill');
@@ -2311,6 +2407,7 @@
       state.stopRequested = true;
       setLog('正在当前条结束后停止...');
     });
+    dom.btnReloadPage.addEventListener('click', () => location.reload());
   }
 
   function updatePathPreview() {
@@ -2419,6 +2516,9 @@
     dom.btnStop.classList.toggle('hidden', !state.running);
     dom.btnScrollScan.disabled = state.running;
     dom.btnScan.disabled = state.running;
+    if (dom.reloadBanner) {
+      dom.reloadBanner.classList.toggle('hidden', !state.contextInvalidated);
+    }
 
     dom.list.innerHTML = '';
     if (filtered.length === 0) {

@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "FlowDrop",
-  "version": "2.0.3",
+  "version": "2.0.4",
   "description": "一键批量下载 Google Flow Music (WAV/MP3) 与 Google Flow (720p/1080p MP4)，内置纯浏览器 MP4 自动转 WAV 与自选本地保存目录，支持 SPA 切页与新域名一键适配。",
   "icons": {
     "16": "icons/icon16.png",
