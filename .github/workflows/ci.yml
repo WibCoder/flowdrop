@@ -1,0 +1,83 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  validate-extension:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate manifest.json
+        run: |
+          node -e '
+          const fs = require("fs");
+          const path = require("path");
+          const manifest = JSON.parse(fs.readFileSync(path.join("extension", "manifest.json"), "utf8"));
+          if (manifest.manifest_version !== 3) {
+            throw new Error("Expected manifest_version 3, got " + manifest.manifest_version);
+          }
+          for (const key of ["name", "version"]) {
+            if (typeof manifest[key] !== "string" || !manifest[key]) {
+              throw new Error("Invalid manifest field: " + key);
+            }
+          }
+          if (!Array.isArray(manifest.permissions)) {
+            throw new Error("manifest.permissions must be an array");
+          }
+          const permRe = /^[a-z][a-zA-Z0-9._-]*$/;
+          for (const p of manifest.permissions) {
+            if (typeof p !== "string" || !permRe.test(p)) {
+              throw new Error("Invalid permission entry: " + p);
+            }
+          }
+          const urlRe = /^(https?|\*):\/\/(\*|(\*\.)?[^/*]+)\/.*$/;
+          for (const key of ["host_permissions", "optional_host_permissions"]) {
+            if (manifest[key] !== undefined) {
+              if (!Array.isArray(manifest[key])) throw new Error(key + " must be an array");
+              for (const pattern of manifest[key]) {
+                if (typeof pattern !== "string" || !urlRe.test(pattern)) {
+                  throw new Error("Invalid " + key + " pattern: " + pattern);
+                }
+              }
+            }
+          }
+          if (!manifest.background || typeof manifest.background.service_worker !== "string") {
+            throw new Error("background.service_worker is required");
+          }
+          if (!fs.existsSync(path.join("extension", manifest.background.service_worker))) {
+            throw new Error("Missing service worker file: " + manifest.background.service_worker);
+          }
+          for (const icon of Object.values(manifest.icons || {})) {
+            if (!fs.existsSync(path.join("extension", icon))) {
+              throw new Error("Missing icon file: " + icon);
+            }
+          }
+          console.log("manifest.json validation passed");
+          '
+      - name: Check extension JavaScript syntax
+        run: |
+          find extension -type f -name "*.js" -print0 | while IFS= read -r -d "" f; do
+            echo "Checking $f"
+            node --check "$f"
+          done
+      - name: Package extension zip
+        run: |
+          python3 -c '
+          import os, zipfile
+          out = "flowdrop-extension.zip"
+          with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zf:
+              for root, _, files in os.walk("extension"):
+                  for name in files:
+                      full = os.path.join(root, name)
+                      arc = os.path.relpath(full, "extension")
+                      zf.write(full, arc)
+          size = os.path.getsize(out)
+          assert size > 0, "zip is empty"
+          with zipfile.ZipFile(out) as zf:
+              assert "manifest.json" in zf.namelist(), "manifest.json missing from zip"
+              assert zf.testzip() is None, "zip integrity check failed"
+          print("Packaged", out, size, "bytes")
+          '
